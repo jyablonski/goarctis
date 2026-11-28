@@ -15,28 +15,17 @@ import (
 )
 
 type TrayConfig struct {
-	DisableGameBuds bool
-	DisableRazer    bool
-	DisableHyperX   bool
-	DisableSystem   bool
+	// HiddenDeviceTypes omits sections for disabled integrations, keyed by
+	// protocol device type.
+	HiddenDeviceTypes map[string]bool
+	DisableSystem     bool
 }
 
 type TrayManager struct {
 	mStatus *systray.MenuItem
 	mQuit   *systray.MenuItem
 
-	gameBudsMenu  *systray.MenuItem
-	gameBudsLeft  *systray.MenuItem
-	gameBudsRight *systray.MenuItem
-	gameBudsCase  *systray.MenuItem
-	gameBudsANC   *systray.MenuItem
-	razerMenu     *systray.MenuItem
-	razerBattery  *systray.MenuItem
-	razerCharging *systray.MenuItem
-	razerWarning  *systray.MenuItem
-
-	hyperxMenu    *systray.MenuItem
-	hyperxBattery *systray.MenuItem
+	sections []*sectionMenu
 
 	dockerMenu    *systray.MenuItem
 	dockerStatus  *systray.MenuItem
@@ -89,31 +78,11 @@ func (t *TrayManager) Initialize(cfg TrayConfig) {
 	t.mStatus = systray.AddMenuItem("Initializing...", "Connection status")
 	t.mStatus.Disable()
 
-	// GameBuds section. Hidden until the first state update arrives so the
-	// section disappears entirely when no GameBuds device is discovered.
-	if !cfg.DisableGameBuds {
-		systray.AddSeparator()
-		t.gameBudsMenu = addDisabledHiddenMenuItem("🎧 GameBuds", "SteelSeries Arctis GameBuds")
-		t.gameBudsLeft = addDisabledHiddenMenuItem("  Left: --", "Left earbud battery")
-		t.gameBudsRight = addDisabledHiddenMenuItem("  Right: --", "Right earbud battery")
-		t.gameBudsCase = addDisabledHiddenMenuItem("  Case: --", "Charging case battery")
-		t.gameBudsANC = addDisabledHiddenMenuItem("  ANC: Unknown", "Noise cancellation mode")
-	}
-
-	if !cfg.DisableRazer {
-		systray.AddSeparator()
-		t.razerMenu = addDisabledHiddenMenuItem("🖱️ Razer Device", "Razer Device")
-		t.razerBattery = addDisabledHiddenMenuItem("  Battery: --", "Battery level")
-		t.razerCharging = addDisabledHiddenMenuItem("  Charging: --", "Charging status")
-		t.razerWarning = addDisabledHiddenMenuItem("  Battery unavailable", "Razer battery warning")
-	}
-
-	// HyperX section (only added if not disabled). Hidden at startup until the
-	// first poll returns a connected state.
-	if !cfg.DisableHyperX {
-		systray.AddSeparator()
-		t.hyperxMenu = addDisabledHiddenMenuItem("🎧 HyperX Cloud Alpha Wireless", "HyperX Cloud Alpha Wireless")
-		t.hyperxBattery = addDisabledHiddenMenuItem("  Battery: --", "Battery level")
+	// Device sections stay hidden until their device reports a visible state.
+	for _, spec := range deviceSections {
+		if !cfg.HiddenDeviceTypes[spec.deviceType] {
+			t.sections = append(t.sections, newSectionMenu(spec))
+		}
 	}
 
 	if !cfg.DisableSystem {
@@ -169,18 +138,6 @@ func addDisabledHiddenMenuItem(title, tooltip string) *systray.MenuItem {
 	return item
 }
 
-func (t *TrayManager) gameBudsItems() []*systray.MenuItem {
-	return []*systray.MenuItem{t.gameBudsMenu, t.gameBudsLeft, t.gameBudsRight, t.gameBudsCase, t.gameBudsANC}
-}
-
-func (t *TrayManager) razerItems() []*systray.MenuItem {
-	return []*systray.MenuItem{t.razerMenu, t.razerBattery, t.razerCharging, t.razerWarning}
-}
-
-func (t *TrayManager) hyperxItems() []*systray.MenuItem {
-	return []*systray.MenuItem{t.hyperxMenu, t.hyperxBattery}
-}
-
 func showMenuItems(items ...*systray.MenuItem) {
 	for _, item := range items {
 		if item != nil {
@@ -195,112 +152,6 @@ func hideMenuItems(items ...*systray.MenuItem) {
 			item.Hide()
 		}
 	}
-}
-
-func (t *TrayManager) updateGameBuds(state protocol.DeviceState) {
-	if t.gameBudsMenu == nil {
-		return
-	}
-
-	// The GameBuds handler hardcodes IsConnected = true as soon as a dongle
-	// is found, even before any earbud data has arrived. That leaves a ghost
-	// "Left: -- / Right: -- / ANC: Unknown" section whenever the dongle is
-	// plugged in but the earbuds aren't active. Require at least one piece
-	// of real data before showing the section.
-	if !isVisibleGameBudsState(state) {
-		hideMenuItems(t.gameBudsItems()...)
-		return
-	}
-
-	showMenuItems(t.gameBudsItems()...)
-
-	t.gameBudsMenu.SetTitle("🎧 GameBuds")
-	t.gameBudsMenu.Enable()
-
-	leftText := formatGameBudsBattery(state.LeftBattery, state.LeftStatus, "Left")
-	t.gameBudsLeft.SetTitle("  " + leftText)
-	t.gameBudsLeft.Enable()
-
-	rightText := formatGameBudsBattery(state.RightBattery, state.RightStatus, "Right")
-	t.gameBudsRight.SetTitle("  " + rightText)
-	t.gameBudsRight.Enable()
-
-	// The charging case is a separate USB device that only reports while
-	// plugged in. Show its line only when we actually have a reading.
-	if state.DockBattery != nil {
-		t.gameBudsCase.SetTitle(fmt.Sprintf("  %s Case: %d%%", getBatteryIcon(*state.DockBattery), *state.DockBattery))
-		t.gameBudsCase.Enable()
-		t.gameBudsCase.Show()
-	} else {
-		t.gameBudsCase.Hide()
-	}
-
-	ancText := "  ANC: Unknown"
-	if state.ANCMode != nil {
-		ancIcon := getANCIcon(*state.ANCMode)
-		ancText = fmt.Sprintf("  %s ANC: %s", ancIcon, state.ANCMode.String())
-	}
-	t.gameBudsANC.SetTitle(ancText)
-	t.gameBudsANC.Enable()
-}
-
-func (t *TrayManager) updateRazer(state protocol.DeviceState) {
-	if t.razerMenu == nil {
-		return
-	}
-
-	if !state.IsConnected {
-		hideMenuItems(t.razerItems()...)
-		return
-	}
-
-	showMenuItems(t.razerItems()...)
-
-	t.razerMenu.SetTitle("🖱️ Razer Device")
-	t.razerMenu.Enable()
-
-	if state.Warning != "" {
-		t.razerBattery.Hide()
-		t.razerCharging.Hide()
-		t.razerWarning.SetTitle("  ⚠️ " + state.Warning)
-		t.razerWarning.Show()
-		t.razerWarning.Enable()
-		return
-	}
-
-	t.razerWarning.Hide()
-	t.razerBattery.SetTitle(formatBatteryMenuTitle(state.Battery))
-	t.razerBattery.Show()
-	t.razerBattery.Enable()
-
-	chargingText := "  Mode: --"
-	if state.IsCharging != nil {
-		if *state.IsCharging {
-			chargingText = "  ⚡ Mode: Charging"
-		} else {
-			chargingText = "  📡 Mode: Wireless"
-		}
-	}
-	t.razerCharging.SetTitle(chargingText)
-	t.razerCharging.Show()
-	t.razerCharging.Enable()
-}
-
-func (t *TrayManager) updateHyperX(state protocol.DeviceState) {
-	if t.hyperxMenu == nil {
-		return
-	}
-
-	if !state.IsConnected {
-		hideMenuItems(t.hyperxItems()...)
-		return
-	}
-
-	showMenuItems(t.hyperxItems()...)
-	t.hyperxMenu.Enable()
-
-	t.hyperxBattery.SetTitle(formatHyperXBatteryMenuTitle(state))
-	t.hyperxBattery.Enable()
 }
 
 func (t *TrayManager) requestRender() {
@@ -348,9 +199,12 @@ func (t *TrayManager) render(snapshot traySnapshot) {
 }
 
 func (t *TrayManager) renderDevices(devices map[string]protocol.DeviceState) {
-	t.updateGameBuds(deviceMenuStateForType(devices, protocol.DeviceTypeSteelSeriesGameBuds))
-	t.updateRazer(deviceMenuStateForType(devices, protocol.DeviceTypeRazer))
-	t.updateHyperX(deviceMenuStateForType(devices, protocol.DeviceTypeHyperXCloudAlpha))
+	for _, section := range t.sections {
+		section.render(deviceMenuStateForType(devices, section.spec.deviceType))
+	}
+	if t.mStatus != nil && len(devices) > 0 {
+		t.mStatus.SetTitle(formatConnectedStatus(devices))
+	}
 }
 
 func deviceMenuStateForType(devices map[string]protocol.DeviceState, deviceType string) protocol.DeviceState {
@@ -372,17 +226,6 @@ func deviceMenuStateForType(devices map[string]protocol.DeviceState, deviceType 
 	return protocol.DeviceState{DeviceType: deviceType}
 }
 
-func isVisibleDeviceMenuState(state protocol.DeviceState) bool {
-	switch state.DeviceType {
-	case protocol.DeviceTypeSteelSeriesGameBuds:
-		return isVisibleGameBudsState(state)
-	case protocol.DeviceTypeRazer, protocol.DeviceTypeHyperXCloudAlpha:
-		return state.IsConnected
-	default:
-		return false
-	}
-}
-
 func (t *TrayManager) renderTrayIcon(snapshot traySnapshot) {
 	titleParts := buildTrayTitleParts(snapshot.devices, snapshot.dockerState, snapshot.systemState)
 	tooltipParts := buildTrayTooltipParts(snapshot.devices, snapshot.dockerState, snapshot.systemState)
@@ -399,11 +242,7 @@ func (t *TrayManager) renderTrayIcon(snapshot traySnapshot) {
 
 func buildTrayTitleParts(devices map[string]protocol.DeviceState, dockerState docker.DockerState, systemState system.State) []string {
 	var parts []string
-	for _, deviceType := range []string{
-		protocol.DeviceTypeSteelSeriesGameBuds,
-		protocol.DeviceTypeHyperXCloudAlpha,
-		protocol.DeviceTypeRazer,
-	} {
+	for _, deviceType := range trayTitleOrder {
 		if title := deviceTrayTitleForType(devices, deviceType); title != "" {
 			parts = append(parts, title)
 		}
@@ -439,33 +278,6 @@ func deviceTrayTitleForType(devices map[string]protocol.DeviceState, deviceType 
 	return ""
 }
 
-func deviceTrayTitle(state protocol.DeviceState) string {
-	switch state.DeviceType {
-	case protocol.DeviceTypeSteelSeriesGameBuds:
-		if !isVisibleGameBudsState(state) {
-			return ""
-		}
-		return formatTrayBattery("🎧", gameBudsTrayBattery(state), false)
-	case protocol.DeviceTypeRazer:
-		if !state.IsConnected || state.Warning != "" || state.Battery == nil {
-			return ""
-		}
-		return formatTrayBattery("🖱️", *state.Battery, false)
-	case protocol.DeviceTypeHyperXCloudAlpha:
-		if !state.IsConnected {
-			return ""
-		}
-		battery := -1
-		if state.Battery != nil {
-			battery = *state.Battery
-		}
-		charging := state.IsCharging != nil && *state.IsCharging
-		return formatTrayBattery("🎧", battery, charging)
-	default:
-		return ""
-	}
-}
-
 func buildTrayTooltipParts(devices map[string]protocol.DeviceState, dockerState docker.DockerState, systemState system.State) []string {
 	var parts []string
 	for _, state := range devices {
@@ -484,24 +296,6 @@ func buildTrayTooltipParts(devices map[string]protocol.DeviceState, dockerState 
 		}
 	}
 	return parts
-}
-
-func deviceTrayTooltip(state protocol.DeviceState) string {
-	switch state.DeviceType {
-	case protocol.DeviceTypeSteelSeriesGameBuds:
-		if isVisibleGameBudsState(state) {
-			return fmt.Sprintf("GameBuds: %s", state.String())
-		}
-	case protocol.DeviceTypeRazer:
-		if state.IsConnected && state.Warning == "" {
-			return fmt.Sprintf("Razer: %s", state.String())
-		}
-	case protocol.DeviceTypeHyperXCloudAlpha:
-		if state.IsConnected {
-			return fmt.Sprintf("HyperX: %s", state.String())
-		}
-	}
-	return ""
 }
 
 func (t *TrayManager) UpdateDockerState(state docker.DockerState) {
@@ -668,6 +462,20 @@ func formatHyperXBatteryMenuTitle(state protocol.DeviceState) string {
 		return "  ⚡ Battery: Charging"
 	}
 	return formatBatteryMenuTitle(state.Battery)
+}
+
+func formatEarbudBatteryMenuTitle(side string, battery *int) string {
+	if battery == nil {
+		return fmt.Sprintf("  🎧 %s: --", side)
+	}
+	return fmt.Sprintf("  %s %s: %d%%", getBatteryIcon(*battery), side, *battery)
+}
+
+func formatANCMenuTitle(mode *protocol.ANCMode) string {
+	if mode == nil {
+		return "  ANC: Unknown"
+	}
+	return fmt.Sprintf("  %s ANC: %s", getANCIcon(*mode), mode.String())
 }
 
 func formatTrayBattery(icon string, battery int, charging bool) string {

@@ -1,13 +1,14 @@
 package device
 
 import (
+	"context"
 	"errors"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jyablonski/goarctis/pkg/protocol"
+	"golang.org/x/sys/unix"
 )
 
 type scriptedTransport struct {
@@ -75,59 +76,42 @@ func makeResp(subcmd, dataByte byte) []byte {
 	return r
 }
 
-func newHarness(tr *scriptedTransport) *HyperXDevice {
-	d := NewHyperXDeviceWithDeps(nil, func(string) (hidTransport, error) { return tr, nil })
-	d.hidrawPath = "/dev/hidraw-test"
-	d.transport = tr
-	return d
+func newHarness(tr *scriptedTransport) *hyperxSource {
+	s := newHyperXSource(nil, func(string) (hidTransport, error) { return tr, nil })
+	s.tr.set(tr)
+	return s
+}
+
+func hyperxFS(present bool) *MockFileSystem {
+	fs := &MockFileSystem{
+		dirContents: map[string][]os.FileInfo{"/sys/class/hidraw": {MockFileInfo{name: "hidraw0"}}},
+		files:       map[string][]byte{"/sys/class/hidraw/hidraw0/device/uevent": []byte("HID_ID=0003:00001234:00005678\n")},
+	}
+	if present {
+		fs.dirContents["/sys/class/hidraw"] = append(fs.dirContents["/sys/class/hidraw"], MockFileInfo{name: "hidraw7"})
+		fs.files["/sys/class/hidraw/hidraw7/device/uevent"] = []byte("HID_ID=0003:000003F0:0000098D\n")
+		fs.files["/sys/class/hidraw/hidraw7/device/../bInterfaceNumber"] = []byte("03\n")
+	}
+	return fs
 }
 
 func TestHyperX_FindDevice_Success(t *testing.T) {
-	fs := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-				MockFileInfo{name: "hidraw7"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent":              []byte("HID_ID=0003:00001234:00005678\n"),
-			"/sys/class/hidraw/hidraw7/device/uevent":              []byte("HID_ID=0003:000003F0:0000098D\n"),
-			"/sys/class/hidraw/hidraw7/device/../bInterfaceNumber": []byte("03\n"),
-		},
+	match, err := findHyperXDevice(hyperxFS(true))
+	if err != nil {
+		t.Fatalf("findHyperXDevice: %v", err)
 	}
-
-	d := NewHyperXDeviceWithDeps(fs, openRealHIDTransport)
-	if err := d.FindDevice(); err != nil {
-		t.Fatalf("FindDevice: %v", err)
-	}
-	if d.hidrawPath != "/dev/hidraw7" {
-		t.Errorf("hidrawPath = %q, want /dev/hidraw7", d.hidrawPath)
-	}
-	if d.interfaceNum != "03" {
-		t.Errorf("interfaceNum = %q, want 03", d.interfaceNum)
+	if match.Path != "/dev/hidraw7" || match.InterfaceNumber != "03" {
+		t.Errorf("match = %+v, want /dev/hidraw7 interface 03", match)
 	}
 }
 
 func TestHyperX_FindDevice_NotFound(t *testing.T) {
-	fs := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {MockFileInfo{name: "hidraw0"}},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent": []byte("HID_ID=0003:00001234:00005678\n"),
-		},
-	}
-
-	d := NewHyperXDeviceWithDeps(fs, openRealHIDTransport)
-	if err := d.FindDevice(); err == nil {
-		t.Fatal("expected error for missing HyperX device")
-	} else if !errors.Is(err, ErrHyperXNotFound) {
-		t.Fatalf("FindDevice error = %v, want ErrHyperXNotFound", err)
+	if _, err := findHyperXDevice(hyperxFS(false)); !errors.Is(err, ErrHyperXNotFound) {
+		t.Fatalf("err = %v, want ErrHyperXNotFound", err)
 	}
 }
 
-func TestHyperX_PollOnce_Normal(t *testing.T) {
+func TestHyperX_Poll_Normal(t *testing.T) {
 	tr := &scriptedTransport{
 		reads: []readResult{
 			{data: makeResp(hyperxSubOnline, 0x00)},
@@ -135,16 +119,7 @@ func TestHyperX_PollOnce_Normal(t *testing.T) {
 			{data: makeResp(hyperxSubBattery, 0x55)},
 		},
 	}
-	d := newHarness(tr)
-
-	var cbState protocol.DeviceState
-	var cbFired int
-	d.SetOnStateChange(func(s protocol.DeviceState) {
-		cbFired++
-		cbState = s
-	})
-
-	d.pollOnce()
+	state := newHarness(tr).Poll(context.Background())
 
 	if tr.drainCount != 1 {
 		t.Errorf("drainCount = %d, want 1", tr.drainCount)
@@ -152,89 +127,58 @@ func TestHyperX_PollOnce_Normal(t *testing.T) {
 	if len(tr.writes) != 3 {
 		t.Fatalf("writes = %d, want 3", len(tr.writes))
 	}
-	if tr.writes[0][2] != hyperxSubOnline {
-		t.Errorf("write[0] subcmd = 0x%02X, want 0x%02X", tr.writes[0][2], hyperxSubOnline)
+	for i, want := range []byte{hyperxSubOnline, hyperxSubCharge, hyperxSubBattery} {
+		if tr.writes[i][2] != want {
+			t.Errorf("write[%d] subcmd = 0x%02X, want 0x%02X", i, tr.writes[i][2], want)
+		}
 	}
-	if tr.writes[1][2] != hyperxSubCharge {
-		t.Errorf("write[1] subcmd = 0x%02X", tr.writes[1][2])
-	}
-	if tr.writes[2][2] != hyperxSubBattery {
-		t.Errorf("write[2] subcmd = 0x%02X", tr.writes[2][2])
-	}
-
-	if cbFired != 1 {
-		t.Errorf("callback fired %d times, want 1", cbFired)
-	}
-	if !cbState.IsConnected {
+	if !state.IsConnected {
 		t.Error("IsConnected = false, want true")
 	}
-	if cbState.Battery == nil || *cbState.Battery != 0x55 {
-		t.Errorf("Battery = %v, want 85", cbState.Battery)
+	if state.Battery == nil || *state.Battery != 0x55 {
+		t.Errorf("Battery = %v, want 85", state.Battery)
 	}
-	if cbState.IsCharging == nil || *cbState.IsCharging {
-		t.Errorf("IsCharging = %v, want &false", cbState.IsCharging)
+	if state.IsCharging == nil || *state.IsCharging {
+		t.Errorf("IsCharging = %v, want &false", state.IsCharging)
 	}
 }
 
-func TestHyperX_PollOnce_HeadsetOff(t *testing.T) {
-	tr := &scriptedTransport{
-		reads: []readResult{
-			{data: makeResp(hyperxSubOnline, 0x01)},
-		},
-	}
-	d := newHarness(tr)
-
-	var cbState protocol.DeviceState
-	d.SetOnStateChange(func(s protocol.DeviceState) { cbState = s })
-
-	d.pollOnce()
+func TestHyperX_Poll_HeadsetOff(t *testing.T) {
+	tr := &scriptedTransport{reads: []readResult{{data: makeResp(hyperxSubOnline, 0x01)}}}
+	state := newHarness(tr).Poll(context.Background())
 
 	if len(tr.writes) != 1 {
 		t.Errorf("writes = %d, want 1 (should short-circuit)", len(tr.writes))
 	}
-	if cbState.IsConnected {
-		t.Error("IsConnected should be false when headset is off")
-	}
-	if cbState.Battery != nil {
-		t.Errorf("Battery = %v, want nil", cbState.Battery)
+	if state.IsConnected || state.Battery != nil {
+		t.Errorf("state = %+v, want disconnected without battery", state)
 	}
 }
 
-func TestHyperX_PollOnce_Charging(t *testing.T) {
+func TestHyperX_Poll_Charging(t *testing.T) {
 	tr := &scriptedTransport{
 		reads: []readResult{
 			{data: makeResp(hyperxSubOnline, 0x00)},
 			{data: makeResp(hyperxSubCharge, 0x01)},
 		},
 	}
-	d := newHarness(tr)
-
-	var cbState protocol.DeviceState
-	d.SetOnStateChange(func(s protocol.DeviceState) { cbState = s })
-
-	d.pollOnce()
+	state := newHarness(tr).Poll(context.Background())
 
 	if len(tr.writes) != 2 {
 		t.Errorf("writes = %d, want 2 (should short-circuit before battery round)", len(tr.writes))
 	}
-	if !cbState.IsConnected {
-		t.Error("IsConnected should be true when charging")
+	if !state.IsConnected || state.Battery != nil {
+		t.Errorf("state = %+v, want connected without battery", state)
 	}
-	if cbState.Battery != nil {
-		t.Errorf("Battery = %v, want nil when charging", cbState.Battery)
-	}
-	if cbState.IsCharging == nil || !*cbState.IsCharging {
-		t.Errorf("IsCharging = %v, want &true", cbState.IsCharging)
+	if state.IsCharging == nil || !*state.IsCharging {
+		t.Errorf("IsCharging = %v, want &true", state.IsCharging)
 	}
 }
 
-func TestHyperX_PollOnce_HeaderMismatchRetries(t *testing.T) {
-	// First response to round 1 has a bogus header (simulates an unsolicited
-	// input report arriving before our answer). Second response is the real
-	// one. doRound should discard the first and accept the second.
+func TestHyperX_Poll_HeaderMismatchRetries(t *testing.T) {
+	// An unsolicited input report arriving before our answer must be skipped.
 	bogus := make([]byte, hyperxReportSize)
 	bogus[0] = 0xFF
-	bogus[1] = 0x00
 
 	tr := &scriptedTransport{
 		reads: []readResult{
@@ -244,120 +188,129 @@ func TestHyperX_PollOnce_HeaderMismatchRetries(t *testing.T) {
 			{data: makeResp(hyperxSubBattery, 0x2A)},
 		},
 	}
-	d := newHarness(tr)
+	state := newHarness(tr).Poll(context.Background())
 
-	var cbState protocol.DeviceState
-	d.SetOnStateChange(func(s protocol.DeviceState) { cbState = s })
-
-	d.pollOnce()
-
-	if cbState.Battery == nil || *cbState.Battery != 0x2A {
-		t.Errorf("Battery = %v, want 42", cbState.Battery)
+	if state.Battery == nil || *state.Battery != 0x2A {
+		t.Errorf("Battery = %v, want 42", state.Battery)
 	}
 }
 
-func TestHyperX_PollOnce_TimeoutMarksDisconnected(t *testing.T) {
-	tr := &scriptedTransport{
-		reads: []readResult{
-			{err: errHyperXReadTimeout},
-		},
-	}
-	d := newHarness(tr)
+func TestHyperX_Poll_TimeoutKeepsTransport(t *testing.T) {
+	tr := &scriptedTransport{reads: []readResult{{err: errHyperXReadTimeout}}}
+	s := newHarness(tr)
 
-	b := 99
-	f := false
-	d.state = protocol.DeviceState{
-		DeviceID:    hyperxDeviceID,
-		DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-		IsConnected: true,
-		Battery:     &b,
-		IsCharging:  &f,
-	}
-
-	var cbState protocol.DeviceState
-	var cbFired int
-	d.SetOnStateChange(func(s protocol.DeviceState) {
-		cbFired++
-		cbState = s
-	})
-
-	d.pollOnce()
-
-	if cbFired != 1 {
-		t.Errorf("callback fired %d times, want 1 (state changed)", cbFired)
-	}
-	if cbState.IsConnected {
+	if state := s.Poll(context.Background()); state.IsConnected {
 		t.Error("IsConnected should be false after timeout")
 	}
+	if !s.tr.isOpen || tr.closed {
+		t.Fatal("a read timeout means the headset is quiet, not that the dongle is gone; transport must stay open")
+	}
 }
 
-func TestHyperX_CallbackOnlyOnChange(t *testing.T) {
+func TestHyperX_Poll_TransportErrorReopensNextPoll(t *testing.T) {
+	broken := &scriptedTransport{reads: []readResult{{err: unix.ENODEV}}}
+	fresh := &scriptedTransport{
+		reads: []readResult{
+			{data: makeResp(hyperxSubOnline, 0x00)},
+			{data: makeResp(hyperxSubCharge, 0x00)},
+			{data: makeResp(hyperxSubBattery, 0x40)},
+		},
+	}
+	opens := 0
+	s := newHyperXSource(hyperxFS(true), func(string) (hidTransport, error) {
+		opens++
+		return fresh, nil
+	})
+	s.tr.set(broken)
+
+	if state := s.Poll(context.Background()); state.IsConnected {
+		t.Fatal("expected disconnected after ENODEV")
+	}
+	if !broken.closed || s.tr.isOpen {
+		t.Fatal("transport should be closed and dropped after ENODEV")
+	}
+
+	state := s.Poll(context.Background())
+	if opens != 1 {
+		t.Fatalf("transport opened %d times, want 1", opens)
+	}
+	if !state.IsConnected || state.Battery == nil || *state.Battery != 0x40 {
+		t.Fatalf("state after reopen = %+v, want connected at 64%%", state)
+	}
+}
+
+func TestHyperX_Poll_HotPlug(t *testing.T) {
+	fs := hyperxFS(false)
 	tr := &scriptedTransport{
 		reads: []readResult{
 			{data: makeResp(hyperxSubOnline, 0x00)},
 			{data: makeResp(hyperxSubCharge, 0x00)},
-			{data: makeResp(hyperxSubBattery, 0x50)},
-			{data: makeResp(hyperxSubOnline, 0x00)},
-			{data: makeResp(hyperxSubCharge, 0x00)},
-			{data: makeResp(hyperxSubBattery, 0x50)},
+			{data: makeResp(hyperxSubBattery, 0x30)},
 		},
 	}
-	d := newHarness(tr)
+	s := newHyperXSource(fs, func(path string) (hidTransport, error) {
+		if path != "/dev/hidraw7" {
+			t.Fatalf("opened %q, want /dev/hidraw7", path)
+		}
+		return tr, nil
+	})
 
-	var cbFired int
-	d.SetOnStateChange(func(protocol.DeviceState) { cbFired++ })
+	if state := s.Poll(context.Background()); state.IsConnected {
+		t.Fatal("expected disconnected while the dongle is absent")
+	}
 
-	d.pollOnce()
-	d.pollOnce()
-
-	if cbFired != 1 {
-		t.Errorf("callback fired %d times, want 1 (second poll had identical state)", cbFired)
+	plugged := hyperxFS(true)
+	s.fs = plugged
+	if state := s.Poll(context.Background()); !state.IsConnected {
+		t.Fatal("expected the dongle to be picked up once plugged in")
 	}
 }
 
 func TestHyperX_DoRound_GivesUpAfterRetries(t *testing.T) {
 	bogus := make([]byte, hyperxReportSize)
 	bogus[0] = 0xDE
-	bogus[1] = 0xAD
 
 	reads := make([]readResult, hyperxHeaderRetries)
 	for i := range reads {
 		reads[i] = readResult{data: bogus}
 	}
-	tr := &scriptedTransport{reads: reads}
-	d := newHarness(tr)
-
-	_, err := d.doRound(tr, hyperxSubOnline)
-	if err == nil {
-		t.Fatal("expected error after exhausted retries")
+	_, err := doHyperXRound(context.Background(), &scriptedTransport{reads: reads}, hyperxSubOnline)
+	if !errors.Is(err, ErrHyperXNoValidResponse) {
+		t.Fatalf("err = %v, want ErrHyperXNoValidResponse", err)
 	}
 }
 
 func TestHyperX_DoRound_PropagatesTransportError(t *testing.T) {
-	tr := &scriptedTransport{
-		reads: []readResult{{err: errors.New("boom")}},
-	}
-	d := newHarness(tr)
-
-	_, err := d.doRound(tr, hyperxSubOnline)
-	if err == nil {
-		t.Fatal("expected error")
+	sentinel := errors.New("boom")
+	_, err := doHyperXRound(context.Background(), &scriptedTransport{reads: []readResult{{err: sentinel}}}, hyperxSubOnline)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want wrapped sentinel", err)
 	}
 }
 
-func TestHyperX_BatteryDeviceInterface(t *testing.T) {
-	var _ BatteryDevice = (*HyperXDevice)(nil)
+func TestHyperX_DoRound_HonorsCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := doHyperXRound(ctx, &scriptedTransport{}, hyperxSubOnline)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestReadTimeoutFor(t *testing.T) {
+	if got := readTimeoutFor(context.Background(), time.Second); got != time.Second {
+		t.Errorf("no deadline: got %v, want 1s", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if got := readTimeoutFor(ctx, time.Second); got > 10*time.Millisecond {
+		t.Errorf("deadline in 10ms: got %v", got)
+	}
 }
 
 func TestHyperX_GetIDNameType(t *testing.T) {
 	d := NewHyperXDevice()
-	if d.GetID() != hyperxDeviceID {
-		t.Errorf("GetID = %q", d.GetID())
-	}
-	if d.GetName() != hyperxDeviceName {
-		t.Errorf("GetName = %q", d.GetName())
-	}
-	if d.GetType() != DeviceTypeHyperXCloudAlpha {
-		t.Errorf("GetType = %q", d.GetType())
+	if d.GetID() != hyperxDeviceID || d.GetName() != hyperxDeviceName || d.GetType() != DeviceTypeHyperXCloudAlpha {
+		t.Errorf("got %q / %q / %q", d.GetID(), d.GetName(), d.GetType())
 	}
 }

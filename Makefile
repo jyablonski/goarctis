@@ -81,6 +81,11 @@ release:
 test-razer:
 	go run cmd/test-razer/main.go
 
+# Probe the Razer Hammerhead V3 HyperSpeed dongle and dump raw frames
+# example: make test-hammerhead ARGS="-duration 60s"
+test-hammerhead:
+	go run cmd/test-hammerhead/main.go $(ARGS)
+
 # Install to /usr/local/bin
 .PHONY: update-systemd
 update-systemd:

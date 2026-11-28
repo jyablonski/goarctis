@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -521,5 +523,73 @@ func TestGetState(t *testing.T) {
 	}
 	if state.ANCMode == nil || *state.ANCMode != ANCTransparency {
 		t.Errorf("ANCMode = %v, want ANCTransparency", state.ANCMode)
+	}
+}
+
+// GameBuds runs one reader goroutine per hidraw interface plus the case poll
+// against a single Handler; run with -race to catch unsynchronized access.
+func TestHandler_ConcurrentAccess(t *testing.T) {
+	h := NewHandler()
+	var changes atomic.Int64
+	h.SetOnChange(func(DeviceState) { changes.Add(1) })
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 200 {
+				report := make([]byte, 10)
+				report[0] = ReportStatus
+				report[3], report[4] = byte(StatusWorn), byte(StatusOut)
+				report[5], report[6] = byte((i+j)%100), byte(j%100)
+				_ = h.ParseReport(report)
+			}
+		}()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for j := range 200 {
+			h.SetDockBattery(j % 100)
+			if j%50 == 0 {
+				h.ClearDockBattery()
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			s := h.GetState()
+			if s.LeftBattery != nil {
+				_ = *s.LeftBattery
+			}
+		}
+	}()
+	wg.Wait()
+
+	if changes.Load() == 0 {
+		t.Fatal("expected state-change callbacks")
+	}
+}
+
+func TestHandler_GetStateReturnsCopy(t *testing.T) {
+	h := NewHandler()
+	_ = h.ParseReport([]byte{ReportBattery, 40, 50})
+	s := h.GetState()
+	*s.LeftBattery = 99
+	if got := *h.GetState().LeftBattery; got != 40 {
+		t.Fatalf("mutating a returned state leaked into the handler: left = %d", got)
+	}
+}
+
+func TestHandler_ClearDockBattery(t *testing.T) {
+	h := NewHandler()
+	h.SetDockBattery(70)
+	var cleared DeviceState
+	h.SetOnChange(func(s DeviceState) { cleared = s })
+	h.ClearDockBattery()
+	if cleared.DockBattery != nil || h.GetState().DockBattery != nil {
+		t.Fatal("ClearDockBattery should drop the case reading and notify")
 	}
 }

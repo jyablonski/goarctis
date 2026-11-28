@@ -6,10 +6,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/getlantern/systray"
+	"github.com/jyablonski/goarctis/pkg/debuglog"
 	"github.com/jyablonski/goarctis/pkg/device"
 	"github.com/jyablonski/goarctis/pkg/docker"
 	"github.com/jyablonski/goarctis/pkg/protocol"
@@ -24,9 +27,7 @@ var (
 	trayManager     *ui.TrayManager
 	dockerMonitor   *docker.Monitor
 	systemMonitor   *system.Monitor
-	disableGameBuds bool
-	disableRazer    bool
-	disableHyperX   bool
+	disabledDevices map[device.DeviceType]bool
 	disableSystem   bool
 	gpuGuardConfig  system.GovernorConfig
 )
@@ -34,12 +35,31 @@ var (
 func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	doSelfUpdate := flag.Bool("self-update", false, "Update goarctis to the latest release and restart the service")
-	flag.BoolVar(&disableGameBuds, "disable-gamebuds", false, "Disable SteelSeries GameBuds monitoring")
-	flag.BoolVar(&disableRazer, "disable-razer", false, "Disable Razer device monitoring")
-	flag.BoolVar(&disableHyperX, "disable-hyperx", false, "Disable HyperX Cloud Alpha Wireless monitoring")
-	flag.BoolVar(&disableSystem, "disable-system", false, "Disable CPU and memory monitoring")
+	disable := flag.String("disable", "", "Comma-separated sources to disable: "+strings.Join(disableNames(), ", "))
+	debug := flag.Bool("debug", false, "Log every device report and poll (verbose)")
+	// Deprecated per-source flags, kept so existing service units keep working.
+	legacyDisable := make(map[string]*bool)
+	for _, name := range disableNames() {
+		legacyDisable[name] = flag.Bool("disable-"+name, false, "Deprecated: use -disable="+name)
+	}
 	gpuThermalGuard := flag.Bool("gpu-thermal-guard", false, "Auto-reduce NVIDIA GPU power limit above a temperature threshold (needs root)")
 	flag.Parse()
+
+	names, err := parseDisableList(*disable, legacyDisable)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	disabledDevices = make(map[device.DeviceType]bool)
+	for _, name := range names {
+		if name == "system" {
+			disableSystem = true
+			continue
+		}
+		kind, _ := device.KindByName(name)
+		disabledDevices[kind.Type] = true
+	}
+	debuglog.SetEnabled(*debug)
 
 	gpuGuardConfig = system.DefaultGovernorConfig(*gpuThermalGuard)
 
@@ -74,39 +94,27 @@ func main() {
 
 func onReady() {
 	trayManager = ui.NewTrayManager()
+	hiddenTypes := make(map[string]bool, len(disabledDevices))
+	for deviceType := range disabledDevices {
+		hiddenTypes[string(deviceType)] = true
+	}
 	trayManager.Initialize(ui.TrayConfig{
-		DisableGameBuds: disableGameBuds,
-		DisableRazer:    disableRazer,
-		DisableHyperX:   disableHyperX,
-		DisableSystem:   disableSystem,
+		HiddenDeviceTypes: hiddenTypes,
+		DisableSystem:     disableSystem,
 	})
 
 	deviceManager = device.NewDeviceManager()
 	deviceManager.SetOnStateChange(onStateChange)
 
-	go func() {
-		if err := deviceManager.DiscoverDevices(device.DiscoveryConfig{
-			DisableGameBuds: disableGameBuds,
-			DisableRazer:    disableRazer,
-			DisableHyperX:   disableHyperX,
-		}); err != nil {
-			log.Printf("Failed to discover devices: %v", err)
-			trayManager.SetStatus("No devices found")
-			return
-		}
-
-		devices := deviceManager.GetAllDevices()
-		if len(devices) == 0 {
-			trayManager.SetStatus("No devices found")
-			return
-		}
-
-		trayManager.SetStatus(fmt.Sprintf("Connected: %d device(s)", len(devices)))
-
+	if err := deviceManager.RegisterDevices(device.DiscoveryConfig{Disabled: disabledDevices}); err != nil {
+		log.Printf("Device monitoring off: %v", err)
+		trayManager.SetStatus("Device monitoring disabled")
+	} else {
+		trayManager.SetStatus("Searching for devices...")
 		if err := deviceManager.StartAll(); err != nil {
 			log.Printf("Failed to start some devices: %v", err)
 		}
-	}()
+	}
 
 	dockerMonitor = docker.NewMonitor(10 * time.Second)
 	dockerMonitor.SetOnChange(func(state docker.DockerState) {
@@ -170,4 +178,43 @@ func cleanup() {
 func onExit() {
 	log.Println("onExit called")
 	cleanup()
+}
+
+func disableNames() []string {
+	names := make([]string, 0, len(device.Kinds)+1)
+	for _, kind := range device.Kinds {
+		names = append(names, kind.Name)
+	}
+	return append(names, "system")
+}
+
+// parseDisableList merges -disable=a,b with the deprecated -disable-<name>
+// booleans and rejects unknown names.
+func parseDisableList(list string, legacy map[string]*bool) ([]string, error) {
+	valid := disableNames()
+	seen := make(map[string]bool)
+	var names []string
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+
+	for _, raw := range strings.Split(list, ",") {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if !slices.Contains(valid, name) {
+			return nil, fmt.Errorf("unknown -disable value %q (valid: %s)", name, strings.Join(valid, ", "))
+		}
+		add(name)
+	}
+	for _, name := range valid {
+		if flagValue, ok := legacy[name]; ok && *flagValue {
+			add(name)
+		}
+	}
+	return names, nil
 }
