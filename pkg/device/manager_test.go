@@ -3,6 +3,7 @@ package device
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jyablonski/goarctis/pkg/protocol"
 )
@@ -107,39 +108,55 @@ func TestStartAll_NoDevices(t *testing.T) {
 	}
 }
 
-func TestDiscoveryConfig_Defaults(t *testing.T) {
-	cfg := DiscoveryConfig{}
+func TestRegisterDevices_AllDisabled(t *testing.T) {
+	dm := NewDeviceManager()
 
-	if cfg.DisableGameBuds {
-		t.Error("DisableGameBuds should default to false")
+	disabled := make(map[DeviceType]bool)
+	for _, kind := range Kinds {
+		disabled[kind.Type] = true
 	}
-	if cfg.DisableRazer {
-		t.Error("DisableRazer should default to false")
+
+	err := dm.RegisterDevices(DiscoveryConfig{Disabled: disabled})
+	if !errors.Is(err, ErrNoSupportedDevices) {
+		t.Errorf("RegisterDevices error = %v, want ErrNoSupportedDevices", err)
 	}
-	if cfg.DisableHyperX {
-		t.Error("DisableHyperX should default to false")
+	if len(dm.devices) != 0 {
+		t.Errorf("Expected 0 devices when all disabled, got %d", len(dm.devices))
 	}
 }
 
-func TestDiscoverDevices_AllDisabled(t *testing.T) {
+func TestRegisterDevices_RegistersEnabledKindsWithoutHardware(t *testing.T) {
 	dm := NewDeviceManager()
-
-	cfg := DiscoveryConfig{
-		DisableGameBuds: true,
-		DisableRazer:    true,
-		DisableHyperX:   true,
+	dm.kinds = []Kind{
+		{Name: "a", Type: "type_a", New: func() BatteryDevice { return &mockHIDDevice{id: "a"} }},
+		{Name: "b", Type: "type_b", New: func() BatteryDevice { return &mockHIDDevice{id: "b"} }},
 	}
 
-	err := dm.DiscoverDevices(cfg)
-	if err == nil {
-		t.Error("DiscoverDevices should return error when all device types are disabled")
+	if err := dm.RegisterDevices(DiscoveryConfig{Disabled: map[DeviceType]bool{"type_b": true}}); err != nil {
+		t.Fatalf("RegisterDevices: %v", err)
 	}
-	if !errors.Is(err, ErrNoSupportedDevices) {
-		t.Errorf("DiscoverDevices error = %v, want ErrNoSupportedDevices", err)
+	if len(dm.devices) != 1 || dm.GetDevice("a") == nil {
+		t.Fatalf("devices = %v, want only a", dm.devices)
 	}
+}
 
-	if len(dm.devices) != 0 {
-		t.Errorf("Expected 0 devices when all disabled, got %d", len(dm.devices))
+func TestKindsHaveUniqueNamesAndTypes(t *testing.T) {
+	names := map[string]bool{}
+	types := map[DeviceType]bool{}
+	for _, kind := range Kinds {
+		if names[kind.Name] || types[kind.Type] {
+			t.Fatalf("duplicate kind %+v", kind)
+		}
+		names[kind.Name], types[kind.Type] = true, true
+		if got, ok := KindByName(kind.Name); !ok || got.Type != kind.Type {
+			t.Fatalf("KindByName(%q) = %+v, %v", kind.Name, got, ok)
+		}
+		if dev := kind.New(); dev.GetType() != kind.Type {
+			t.Fatalf("%s constructs type %q, want %q", kind.Name, dev.GetType(), kind.Type)
+		}
+	}
+	if _, ok := KindByName("nope"); ok {
+		t.Fatal("KindByName accepted an unknown name")
 	}
 }
 
@@ -209,4 +226,40 @@ func (m *mockHIDDevice) Close() error {
 }
 
 func (m *mockHIDDevice) SetOnStateChange(callback func(protocol.DeviceState)) {
+}
+
+// publishOnCloseDevice simulates a poll loop that is mid-publish when Close
+// waits for it.
+type publishOnCloseDevice struct {
+	mockHIDDevice
+	onChange func(protocol.DeviceState)
+}
+
+func (p *publishOnCloseDevice) SetOnStateChange(cb func(protocol.DeviceState)) { p.onChange = cb }
+
+func (p *publishOnCloseDevice) Close() error {
+	p.onChange(protocol.DeviceState{DeviceID: p.id})
+	return nil
+}
+
+func TestCloseAll_DeviceMayPublishWhileClosing(t *testing.T) {
+	dm := NewDeviceManager()
+	dm.SetOnStateChange(func(string, protocol.DeviceState) {})
+	dev := &publishOnCloseDevice{mockHIDDevice: mockHIDDevice{id: "dev"}}
+	dev.SetOnStateChange(dm.makeStateChangeHandler("dev"))
+	dm.devices["dev"] = dev
+
+	done := make(chan struct{})
+	go func() {
+		dm.CloseAll()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CloseAll deadlocked on a device publishing during Close")
+	}
+	if len(dm.GetAllDevices()) != 0 {
+		t.Fatal("CloseAll should clear devices")
+	}
 }

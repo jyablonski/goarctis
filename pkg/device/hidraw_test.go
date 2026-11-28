@@ -2,14 +2,17 @@ package device
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jyablonski/goarctis/pkg/protocol"
+	"golang.org/x/sys/unix"
 )
 
 type MockFileInfo struct {
@@ -53,333 +56,444 @@ func (m *MockFileSystem) OpenFile(name string, flag int, perm os.FileMode) (io.R
 	return nil, fmt.Errorf("file not found")
 }
 
-func TestNewHIDRawManager(t *testing.T) {
-	manager := NewHIDRawManager()
+// fakeHIDRawNode behaves like an opened hidraw node: Read blocks until a
+// report is queued, the node is unplugged, or it is closed.
+type fakeHIDRawNode struct {
+	mu      sync.Mutex
+	writes  [][]byte
+	reports chan []byte
+	readErr chan error
+	closed  chan struct{}
+	once    sync.Once
+	// onWrite lets a test answer a command (e.g. queue the 0xB0 reply).
+	onWrite     func(n *fakeHIDRawNode, p []byte)
+	writeErr    error
+	deadline    time.Time
+	deadlineErr error
+}
 
-	if manager == nil {
-		t.Fatal("NewHIDRawManager returned nil")
-	}
-
-	if manager.protocol == nil {
-		t.Error("Protocol handler is nil")
-	}
-
-	if manager.stopChan == nil {
-		t.Error("Stop channel is nil")
-	}
-
-	if manager.fs == nil {
-		t.Error("FileSystem is nil")
+func newFakeHIDRawNode() *fakeHIDRawNode {
+	return &fakeHIDRawNode{
+		reports: make(chan []byte, 8),
+		readErr: make(chan error, 1),
+		closed:  make(chan struct{}),
 	}
 }
 
-func TestFindDevices_Success(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-				MockFileInfo{name: "hidraw1"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent":              []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/sys/class/hidraw/hidraw0/device/../bInterfaceNumber": []byte("03\n"),
-			"/sys/class/hidraw/hidraw1/device/uevent":              []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/sys/class/hidraw/hidraw1/device/../bInterfaceNumber": []byte("04\n"),
-			"/dev/hidraw0": {},
-			"/dev/hidraw1": {},
-		},
+func (n *fakeHIDRawNode) Read(p []byte) (int, error) {
+	n.mu.Lock()
+	deadline := n.deadline
+	n.mu.Unlock()
+	var timeout <-chan time.Time
+	if !deadline.IsZero() {
+		timeout = time.After(time.Until(deadline))
 	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	err := manager.FindDevices()
-
-	if err != nil {
-		t.Fatalf("FindDevices failed: %v", err)
-	}
-
-	if len(manager.devices) != 2 {
-		t.Errorf("Expected 2 devices, got %d", len(manager.devices))
+	select {
+	case r := <-n.reports:
+		return copy(p, r), nil
+	case err := <-n.readErr:
+		return 0, err
+	case <-n.closed:
+		return 0, os.ErrClosed
+	case <-timeout:
+		return 0, os.ErrDeadlineExceeded
 	}
 }
 
-func TestFindDevices_NoDevices(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {},
-		},
-		files: map[string][]byte{},
+func (n *fakeHIDRawNode) Write(p []byte) (int, error) {
+	n.mu.Lock()
+	if n.writeErr != nil {
+		err := n.writeErr
+		n.mu.Unlock()
+		return 0, err
 	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	err := manager.FindDevices()
-
-	if err == nil {
-		t.Error("Expected error when no devices found")
+	n.writes = append(n.writes, append([]byte(nil), p...))
+	onWrite := n.onWrite
+	n.mu.Unlock()
+	if onWrite != nil {
+		onWrite(n, p)
 	}
-	if !errors.Is(err, ErrNoGameBudsHIDRawDevices) {
-		t.Errorf("FindDevices error = %v, want ErrNoGameBudsHIDRawDevices", err)
-	}
+	return len(p), nil
+}
 
-	expectedError := "no GameBuds hidraw devices found"
-	if err.Error() != expectedError {
-		t.Errorf("Expected error '%s', got '%s'", expectedError, err.Error())
+func (n *fakeHIDRawNode) SetReadDeadline(t time.Time) error {
+	n.mu.Lock()
+	if n.deadlineErr != nil {
+		defer n.mu.Unlock()
+		return n.deadlineErr
+	}
+	n.deadline = t
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *fakeHIDRawNode) Close() error {
+	n.once.Do(func() { close(n.closed) })
+	return nil
+}
+
+func (n *fakeHIDRawNode) isClosed() bool {
+	select {
+	case <-n.closed:
+		return true
+	default:
+		return false
 	}
 }
 
-func TestFindDevices_WrongVendorID(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent": []byte("HID_ID=0003:00001234:00005678\n"),
-		},
+func (n *fakeHIDRawNode) writeCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.writes)
+}
+
+// gameBudsTestFS serves sysfs from MockFileSystem and hands out fake nodes.
+type gameBudsTestFS struct {
+	*MockFileSystem
+	mu        sync.Mutex
+	nodes     map[string]func() io.ReadCloser
+	rdwrError map[string]error
+}
+
+func (f *gameBudsTestFS) OpenFile(name string, flag int, _ os.FileMode) (io.ReadCloser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if flag&os.O_RDWR != 0 {
+		if err := f.rdwrError[name]; err != nil {
+			return nil, err
+		}
 	}
+	if newNode, ok := f.nodes[name]; ok {
+		return newNode(), nil
+	}
+	return nil, fmt.Errorf("open %s: %w", name, os.ErrNotExist)
+}
 
-	manager := NewHIDRawManagerWithFS(mockFS)
-	err := manager.FindDevices()
+const (
+	testDongleUevent = "HID_ID=0003:00001038:0000230A\n"
+	testCaseUevent   = "HID_ID=0003:00001038:0000230C\n"
+)
 
-	if err == nil {
-		t.Error("Expected error when wrong vendor ID")
+func newGameBudsTestFS() *gameBudsTestFS {
+	return &gameBudsTestFS{
+		MockFileSystem: &MockFileSystem{
+			dirContents: map[string][]os.FileInfo{"/sys/class/hidraw": {}},
+			files:       map[string][]byte{},
+		},
+		nodes:     map[string]func() io.ReadCloser{},
+		rdwrError: map[string]error{},
 	}
 }
 
-func TestFindDevices_CaseInsensitiveHIDID(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent":              []byte("HID_ID=0003:00001038:0000230a\n"),
-			"/sys/class/hidraw/hidraw0/device/../bInterfaceNumber": []byte("03\n"),
-			"/dev/hidraw0": {},
-		},
-	}
+func (f *gameBudsTestFS) plug(hidraw, uevent, iface string, newNode func() io.ReadCloser) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dirContents["/sys/class/hidraw"] = append(f.dirContents["/sys/class/hidraw"], MockFileInfo{name: hidraw})
+	f.files["/sys/class/hidraw/"+hidraw+"/device/uevent"] = []byte(uevent)
+	f.files["/sys/class/hidraw/"+hidraw+"/device/../bInterfaceNumber"] = []byte(iface + "\n")
+	f.nodes["/dev/"+hidraw] = newNode
+}
 
-	manager := NewHIDRawManagerWithFS(mockFS)
-	if err := manager.FindDevices(); err != nil {
-		t.Fatalf("FindDevices failed: %v", err)
-	}
-	if len(manager.devices) != 1 {
-		t.Errorf("Expected 1 device, got %d", len(manager.devices))
+func (f *gameBudsTestFS) unplugAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dirContents["/sys/class/hidraw"] = nil
+	f.nodes = map[string]func() io.ReadCloser{}
+}
+
+// statusReply builds a 0xB0 report: both worn, given batteries, ANC active.
+func statusReply(left, right byte) []byte {
+	r := make([]byte, 64)
+	r[0] = protocol.ReportStatus
+	r[3], r[4] = byte(protocol.StatusWorn), byte(protocol.StatusWorn)
+	r[5], r[6] = left, right
+	r[9] = byte(protocol.ANCActive)
+	return r
+}
+
+func answerStatus(left, right byte) func(*fakeHIDRawNode, []byte) {
+	return func(n *fakeHIDRawNode, p []byte) {
+		if p[1] == statusQueryCommand {
+			n.reports <- statusReply(left, right)
+		}
 	}
 }
 
-func TestFindDevices_CannotOpenDevice(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent":              []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/sys/class/hidraw/hidraw0/device/../bInterfaceNumber": []byte("03\n"),
-		},
-		openError: fmt.Errorf("permission denied"),
-	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	err := manager.FindDevices()
-
-	if err == nil {
-		t.Error("Expected error when cannot open devices")
-	}
-	if !errors.Is(err, ErrNoHIDRawDevicesOpened) {
-		t.Errorf("FindDevices error = %v, want ErrNoHIDRawDevicesOpened", err)
-	}
-
-	expectedError := "could not open any hidraw devices"
-	if err.Error() != expectedError {
-		t.Errorf("Expected error '%s', got '%s'", expectedError, err.Error())
+func closeGameBuds(t *testing.T, s *gameBudsSource) {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Errorf("Close: %v", err)
 	}
 }
 
-func TestSetOnStateChange(t *testing.T) {
-	manager := NewHIDRawManager()
-	callbackCalled := false
+type publishRecorder struct {
+	ch chan protocol.DeviceState
+}
 
-	manager.SetOnStateChange(func(state protocol.DeviceState) {
-		callbackCalled = true
+func newGameBudsHarness(fs FileSystem) (*gameBudsSource, *publishRecorder) {
+	rec := &publishRecorder{ch: make(chan protocol.DeviceState, 32)}
+	s := newGameBudsSource(fs)
+	s.writeRetryWait = 0
+	s.caseReadTimeout = 50 * time.Millisecond
+	s.setNotifier(func() { rec.ch <- s.Current() })
+	return s, rec
+}
+
+func (r *publishRecorder) waitFor(t *testing.T, match func(protocol.DeviceState) bool) protocol.DeviceState {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case st := <-r.ch:
+			if match(st) {
+				return st
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for published state")
+		}
+	}
+}
+
+func hasBatteries(left, right int) func(protocol.DeviceState) bool {
+	return func(s protocol.DeviceState) bool {
+		return s.LeftBattery != nil && *s.LeftBattery == left && s.RightBattery != nil && *s.RightBattery == right
+	}
+}
+
+func TestGameBuds_PollQueriesStatusAndPublishesReply(t *testing.T) {
+	fs := newGameBudsTestFS()
+	node := newFakeHIDRawNode()
+	node.onWrite = answerStatus(80, 70)
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return node })
+
+	s, rec := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+
+	if state := s.Poll(context.Background()); !state.IsConnected {
+		t.Fatal("expected dongle session to report connected")
+	}
+	if node.writeCount() != 1 || node.writes[0][1] != statusQueryCommand {
+		t.Fatalf("writes = %x, want one 0xB0 status query", node.writes)
+	}
+	st := rec.waitFor(t, hasBatteries(80, 70))
+	if st.ANCMode == nil || *st.ANCMode != protocol.ANCActive {
+		t.Fatalf("ANC = %v, want Active", st.ANCMode)
+	}
+}
+
+func TestGameBuds_AbsentDongle(t *testing.T) {
+	s, _ := newGameBudsHarness(newGameBudsTestFS())
+	if state := s.Poll(context.Background()); state.IsConnected {
+		t.Fatal("expected disconnected with no dongle")
+	}
+	if s.session != nil {
+		t.Fatal("no session should be open")
+	}
+}
+
+func TestGameBuds_UnplugAndReplugStartsFreshSession(t *testing.T) {
+	fs := newGameBudsTestFS()
+	first := newFakeHIDRawNode()
+	first.onWrite = answerStatus(80, 70)
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return first })
+
+	s, rec := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+	s.Poll(context.Background())
+	rec.waitFor(t, hasBatteries(80, 70))
+
+	// Unplug: the blocked read fails with ENODEV and sysfs entries vanish.
+	fs.unplugAll()
+	first.readErr <- fmt.Errorf("read: %w", unix.ENODEV)
+	deadline := time.Now().Add(2 * time.Second)
+	for s.session.lostError() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("session never noticed the unplug")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if state := s.Poll(context.Background()); state.IsConnected {
+		t.Fatal("expected disconnected after unplug")
+	}
+	if !first.isClosed() || s.session != nil {
+		t.Fatal("lost session should be closed and dropped")
+	}
+
+	second := newFakeHIDRawNode()
+	second.onWrite = answerStatus(55, 50)
+	fs.plug("hidraw9", testDongleUevent, "03", func() io.ReadCloser { return second })
+
+	// The fresh reply may already be parsed by the time Poll returns; what
+	// must never appear is the old session's 80%.
+	state := s.Poll(context.Background())
+	if state.LeftBattery != nil && *state.LeftBattery == 80 {
+		t.Fatal("new session carried the stale battery from before the unplug")
+	}
+	rec.waitFor(t, hasBatteries(55, 50))
+}
+
+func TestGameBuds_ReadOnlyFallbackSkipsQuery(t *testing.T) {
+	fs := newGameBudsTestFS()
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return io.NopCloser(bytes.NewReader(nil)) })
+	fs.rdwrError["/dev/hidraw4"] = os.ErrPermission
+
+	s, _ := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+	s.Poll(context.Background())
+	if s.session == nil || len(s.session.interfaces) != 1 || s.session.control() != nil {
+		t.Fatal("expected one read-only interface and no control interface")
+	}
+}
+
+func TestGameBuds_CaseBatteryAndUnplugClearsIt(t *testing.T) {
+	fs := newGameBudsTestFS()
+	dongle := newFakeHIDRawNode()
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return dongle })
+	caseNode := newFakeHIDRawNode()
+	caseNode.onWrite = func(n *fakeHIDRawNode, p []byte) {
+		if p[1] == caseBatteryCommand {
+			n.reports <- []byte{caseBatteryCommand, 0, 0, 85}
+		}
+	}
+	fs.plug("hidraw13", testCaseUevent, "00", func() io.ReadCloser { return caseNode })
+	// Interfaces other than 00 never answer the battery query.
+	fs.plug("hidraw14", testCaseUevent, "01", func() io.ReadCloser { return newFakeHIDRawNode() })
+
+	s, _ := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+
+	state := s.Poll(context.Background())
+	if state.DockBattery == nil || *state.DockBattery != 85 {
+		t.Fatalf("DockBattery = %v, want 85", state.DockBattery)
+	}
+	if s.casePath != "/dev/hidraw13" {
+		t.Fatalf("casePath = %q, want /dev/hidraw13", s.casePath)
+	}
+
+	caseNode.mu.Lock()
+	caseNode.writeErr = fmt.Errorf("write: %w", unix.ENODEV)
+	caseNode.mu.Unlock()
+	state = s.Poll(context.Background())
+	if state.DockBattery != nil {
+		t.Fatalf("DockBattery = %d after case unplug, want nil", *state.DockBattery)
+	}
+	if s.caseFile != nil || !caseNode.isClosed() {
+		t.Fatal("case node should be closed and dropped")
+	}
+}
+
+func TestGameBuds_CaseReadTimeoutKeepsCase(t *testing.T) {
+	fs := newGameBudsTestFS()
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return newFakeHIDRawNode() })
+	caseNode := newFakeHIDRawNode()
+	fs.plug("hidraw13", testCaseUevent, "00", func() io.ReadCloser { return caseNode })
+
+	s, _ := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+
+	start := time.Now()
+	state := s.Poll(context.Background())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("poll took %v; case read must be bounded", elapsed)
+	}
+	if state.DockBattery != nil || s.caseFile == nil {
+		t.Fatal("a silent case should be kept open with no reading")
+	}
+}
+
+func TestGameBuds_CaseWithoutDeadlineSupportIsDisabledOnce(t *testing.T) {
+	fs := newGameBudsTestFS()
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return newFakeHIDRawNode() })
+	opens := 0
+	fs.plug("hidraw13", testCaseUevent, "00", func() io.ReadCloser {
+		opens++
+		n := newFakeHIDRawNode()
+		n.deadlineErr = os.ErrNoDeadline
+		return n
 	})
 
-	if err := manager.protocol.ParseReport([]byte{0xB7, 75, 80}); err != nil {
-		t.Fatalf("ParseReport returned error: %v", err)
+	s, _ := newGameBudsHarness(fs)
+	defer closeGameBuds(t, s)
+	for range 3 {
+		s.Poll(context.Background())
 	}
-
-	if !callbackCalled {
-		t.Error("Callback was not called")
+	if !s.caseDisabled || s.caseFile != nil {
+		t.Fatal("case polling should be disabled and the node closed")
 	}
-}
-
-func TestGetState(t *testing.T) {
-	manager := NewHIDRawManager()
-
-	if err := manager.protocol.ParseReport([]byte{0xB7, 75, 80}); err != nil {
-		t.Fatalf("battery ParseReport returned error: %v", err)
-	}
-	if err := manager.protocol.ParseReport([]byte{0xBD, 0x01}); err != nil {
-		t.Fatalf("ANC ParseReport returned error: %v", err)
-	}
-
-	state := manager.GetState()
-
-	if state.LeftBattery == nil || *state.LeftBattery != 75 {
-		val := 0
-		if state.LeftBattery != nil {
-			val = *state.LeftBattery
-		}
-		t.Errorf("Left battery = %d, want 75", val)
-	}
-	if state.RightBattery == nil || *state.RightBattery != 80 {
-		val := 0
-		if state.RightBattery != nil {
-			val = *state.RightBattery
-		}
-		t.Errorf("Right battery = %d, want 80", val)
-	}
-	if state.ANCMode == nil || *state.ANCMode != protocol.ANCTransparency {
-		t.Errorf("ANC mode = %v, want Transparency", state.ANCMode)
+	if opens != 1 {
+		t.Fatalf("case opened %d times, want 1 (no retry loop)", opens)
 	}
 }
 
-func TestStopAndClose(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw0"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw0/device/uevent": []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/dev/hidraw0": {},
-		},
-	}
+func TestGameBuds_CloseStopsReaders(t *testing.T) {
+	fs := newGameBudsTestFS()
+	node := newFakeHIDRawNode()
+	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return node })
 
-	manager := NewHIDRawManagerWithFS(mockFS)
-	err := manager.FindDevices()
-	if err != nil {
-		t.Fatalf("FindDevices failed: %v", err)
-	}
+	s, _ := newGameBudsHarness(fs)
+	s.Poll(context.Background())
+	session := s.session
 
-	if err := manager.Close(); err != nil {
-		t.Errorf("Close returned error: %v", err)
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
-
+	if !node.isClosed() || s.session != nil {
+		t.Fatal("Close should close every interface")
+	}
+	exited := make(chan struct{})
+	go func() {
+		session.wg.Wait()
+		close(exited)
+	}()
 	select {
-	case <-manager.stopChan:
-	case <-time.After(100 * time.Millisecond):
-		t.Error("Stop channel was not closed")
+	case <-exited:
+	case <-time.After(time.Second):
+		t.Fatal("reader goroutines still running after Close")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }
 
-func TestStart_NoDevices(t *testing.T) {
-	manager := NewHIDRawManager()
+func TestWriteWithRetry(t *testing.T) {
+	t.Run("retries transient errors", func(t *testing.T) {
+		node := newFakeHIDRawNode()
+		node.writeErr = unix.ETIMEDOUT
+		err := writeWithRetry(context.Background(), node, gameBudsCommand(statusQueryCommand), 0)
+		if !errors.Is(err, ErrHIDWriteFailed) || !errors.Is(err, unix.ETIMEDOUT) {
+			t.Fatalf("err = %v, want ErrHIDWriteFailed wrapping ETIMEDOUT", err)
+		}
+	})
+	t.Run("stops on unplug", func(t *testing.T) {
+		calls := 0
+		w := writerFunc(func(p []byte) (int, error) {
+			calls++
+			return 0, unix.ENODEV
+		})
+		err := writeWithRetry(context.Background(), w, gameBudsCommand(statusQueryCommand), 0)
+		if !isDeviceGone(err) || calls != 1 {
+			t.Fatalf("err = %v after %d calls, want one ENODEV attempt", err, calls)
+		}
+	})
+}
 
-	err := manager.Start()
-	if err == nil {
-		t.Error("Start should return error when no devices")
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestGameBuds_DeviceIdentity(t *testing.T) {
+	d := NewGameBudsDevice()
+	if d.GetID() != gameBudsDeviceID || d.GetName() != gameBudsDeviceName || d.GetType() != DeviceTypeSteelSeriesGameBuds {
+		t.Errorf("got %q / %q / %q", d.GetID(), d.GetName(), d.GetType())
+	}
+	if d.IsConnected() {
+		t.Error("a device that has not polled yet must not report connected")
 	}
 }
 
-func TestFindCaseDevice_Found(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {MockFileInfo{name: "hidraw13"}},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw13/device/uevent":              []byte("HID_ID=0003:00001038:0000230C\n"),
-			"/sys/class/hidraw/hidraw13/device/../bInterfaceNumber": []byte("00\n"),
-			"/dev/hidraw13": {},
-		},
-	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	manager.findCaseDevice()
-
-	if manager.caseDevice == nil {
-		t.Fatal("expected caseDevice to be set when the case is plugged in")
-	}
-	if manager.caseDevice.path != "/dev/hidraw13" {
-		t.Errorf("caseDevice.path = %q, want /dev/hidraw13", manager.caseDevice.path)
-	}
-}
-
-func TestFindCaseDevice_SkipsNonControlInterface(t *testing.T) {
-	// The case exposes interfaces 00/01/02; only 00 (FFC0) answers the battery
-	// query, so a case present with only other interfaces must not be selected.
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {MockFileInfo{name: "hidraw14"}},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw14/device/uevent":              []byte("HID_ID=0003:00001038:0000230C\n"),
-			"/sys/class/hidraw/hidraw14/device/../bInterfaceNumber": []byte("01\n"),
-			"/dev/hidraw14": {},
-		},
-	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	manager.findCaseDevice()
-
-	if manager.caseDevice != nil {
-		t.Errorf("expected caseDevice nil for non-control interface, got %q", manager.caseDevice.path)
-	}
-}
-
-func TestFindCaseDevice_NotPresent(t *testing.T) {
-	// Only the dongle is plugged in; case battery is simply unavailable.
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {MockFileInfo{name: "hidraw4"}},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw4/device/uevent":              []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/sys/class/hidraw/hidraw4/device/../bInterfaceNumber": []byte("03\n"),
-			"/dev/hidraw4": {},
-		},
-	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	manager.findCaseDevice()
-
-	if manager.caseDevice != nil {
-		t.Errorf("expected caseDevice nil when the case is absent, got %q", manager.caseDevice.path)
-	}
-}
-
-func TestFindDevices_DiscoversDongleAndCase(t *testing.T) {
-	mockFS := &MockFileSystem{
-		dirContents: map[string][]os.FileInfo{
-			"/sys/class/hidraw": {
-				MockFileInfo{name: "hidraw4"},
-				MockFileInfo{name: "hidraw13"},
-			},
-		},
-		files: map[string][]byte{
-			"/sys/class/hidraw/hidraw4/device/uevent":               []byte("HID_ID=0003:00001038:0000230A\n"),
-			"/sys/class/hidraw/hidraw4/device/../bInterfaceNumber":  []byte("03\n"),
-			"/sys/class/hidraw/hidraw13/device/uevent":              []byte("HID_ID=0003:00001038:0000230C\n"),
-			"/sys/class/hidraw/hidraw13/device/../bInterfaceNumber": []byte("00\n"),
-			"/dev/hidraw4":  {},
-			"/dev/hidraw13": {},
-		},
-	}
-
-	manager := NewHIDRawManagerWithFS(mockFS)
-	if err := manager.FindDevices(); err != nil {
-		t.Fatalf("FindDevices failed: %v", err)
-	}
-
-	if len(manager.devices) != 1 {
-		t.Errorf("expected 1 dongle interface, got %d", len(manager.devices))
-	}
-	if manager.caseDevice == nil || manager.caseDevice.path != "/dev/hidraw13" {
-		t.Errorf("expected case discovered at /dev/hidraw13, got %+v", manager.caseDevice)
+func TestRealFileSystem_ReadDir(t *testing.T) {
+	if _, err := (RealFileSystem{}).ReadDir(os.TempDir()); err != nil {
+		t.Fatalf("ReadDir(%s): %v", os.TempDir(), err)
 	}
 }

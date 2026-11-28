@@ -1,13 +1,13 @@
 package device
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
-	"sync"
 	"time"
 
+	"github.com/jyablonski/goarctis/pkg/debuglog"
 	"github.com/jyablonski/goarctis/pkg/protocol"
 	"golang.org/x/sys/unix"
 )
@@ -19,6 +19,8 @@ const (
 	hyperxReportSize   = 31
 	hyperxReadTimeout  = 2 * time.Second
 	hyperxPollInterval = 5 * time.Second
+	// Three rounds of up to hyperxHeaderRetries reads each.
+	hyperxPollTimeout = 10 * time.Second
 
 	hyperxCmdHeader0 = 0x21
 	hyperxCmdHeader1 = 0xBB
@@ -39,7 +41,6 @@ var (
 	errHyperXReadTimeout     = errors.New("hyperx read timeout")
 	errHyperXUnexpectedPoll  = errors.New("hyperx unexpected poll event")
 	ErrHyperXNotFound        = errors.New("HyperX Cloud Alpha Wireless not found")
-	ErrHyperXDevicePathUnset = errors.New("hyperx device path not set")
 	ErrHyperXNoValidResponse = errors.New("hyperx no valid response")
 )
 
@@ -103,7 +104,7 @@ func (t *realHIDTransport) Drain() error {
 		if err != nil {
 			return fmt.Errorf("drain: %w", err)
 		}
-		log.Printf("🎧 HyperX: drained stale report (%d bytes): %s", n, hex.EncodeToString(buf[:n]))
+		debuglog.Printf("🎧 HyperX: drained stale report (%d bytes): %s", n, hex.EncodeToString(buf[:n]))
 	}
 }
 
@@ -111,198 +112,113 @@ func (t *realHIDTransport) Close() error {
 	return unix.Close(t.fd)
 }
 
-type HyperXDevice struct {
-	fs           FileSystem
-	hidrawPath   string
-	interfaceNum string
-
-	transportNew func(path string) (hidTransport, error)
-	transport    hidTransport
-
-	state    protocol.DeviceState
-	mu       sync.RWMutex
-	onChange func(protocol.DeviceState)
-
-	stopChan chan struct{}
-	stopped  bool
+// NewHyperXDevice monitors the HyperX dongle, re-discovering it on each poll
+// while it is absent.
+func NewHyperXDevice() *PolledDevice {
+	return newPolledDevice(hyperxDeviceID, hyperxDeviceName, DeviceTypeHyperXCloudAlpha,
+		hyperxPollInterval, hyperxPollTimeout, newHyperXSource(RealFileSystem{}, openRealHIDTransport))
 }
 
-func NewHyperXDevice() *HyperXDevice {
-	return &HyperXDevice{
-		fs:           RealFileSystem{},
-		transportNew: openRealHIDTransport,
-		state: protocol.DeviceState{
-			DeviceID:    hyperxDeviceID,
-			DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-			IsConnected: false,
+type hyperxSource struct {
+	fs FileSystem
+	tr reopenable[hidTransport]
+}
+
+func newHyperXSource(fs FileSystem, transportNew func(path string) (hidTransport, error)) *hyperxSource {
+	s := &hyperxSource{fs: fs}
+	s.tr = reopenable[hidTransport]{
+		presence: presenceLog{name: "🎧 HyperX"},
+		open: func() (hidTransport, string, error) {
+			match, err := findHyperXDevice(s.fs)
+			if err != nil {
+				return nil, "", err
+			}
+			tr, err := transportNew(match.Path)
+			if err != nil {
+				return nil, "", err
+			}
+			return tr, fmt.Sprintf("%s (interface %s)", match.Path, match.InterfaceNumber), nil
 		},
-		stopChan: make(chan struct{}),
 	}
+	return s
 }
 
-func NewHyperXDeviceWithDeps(fs FileSystem, transportNew func(path string) (hidTransport, error)) *HyperXDevice {
-	return &HyperXDevice{
-		fs:           fs,
-		transportNew: transportNew,
-		state: protocol.DeviceState{
-			DeviceID:    hyperxDeviceID,
-			DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-			IsConnected: false,
-		},
-		stopChan: make(chan struct{}),
-	}
-}
-
-func (h *HyperXDevice) FindDevice() error {
-	matches, err := findHIDRawDevices(h.fs, hyperxVendorID, hyperxProductID)
+func findHyperXDevice(fs FileSystem) (hidrawSysfsDevice, error) {
+	matches, err := findHIDRawDevices(fs, hyperxVendorID, hyperxProductID)
 	if err != nil {
-		return fmt.Errorf("read hidraw: %w", err)
+		return hidrawSysfsDevice{}, fmt.Errorf("read hidraw: %w", err)
+	}
+	if len(matches) == 0 {
+		return hidrawSysfsDevice{}, ErrHyperXNotFound
+	}
+	return matches[0], nil
+}
+
+func (s *hyperxSource) Poll(ctx context.Context) protocol.DeviceState {
+	tr, ok := s.tr.get()
+	if !ok {
+		return hyperxDisconnected()
 	}
 
-	for _, match := range matches {
-		h.hidrawPath = match.Path
-		h.interfaceNum = match.InterfaceNumber
-		log.Printf("🎧 HyperX: found device at %s (interface %s)", h.hidrawPath, match.InterfaceNumber)
-		return nil
-	}
-
-	return ErrHyperXNotFound
-}
-
-func (h *HyperXDevice) GetID() string { return hyperxDeviceID }
-
-func (h *HyperXDevice) GetName() string { return hyperxDeviceName }
-
-func (h *HyperXDevice) GetType() DeviceType { return DeviceTypeHyperXCloudAlpha }
-
-func (h *HyperXDevice) GetState() protocol.DeviceState {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.state
-}
-
-func (h *HyperXDevice) IsConnected() bool {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	return h.state.IsConnected
-}
-
-func (h *HyperXDevice) SetOnStateChange(callback func(protocol.DeviceState)) {
-	h.mu.Lock()
-	h.onChange = callback
-	h.mu.Unlock()
-}
-
-func (h *HyperXDevice) Start() error {
-	if h.hidrawPath == "" {
-		return fmt.Errorf("%w: call FindDevice first", ErrHyperXDevicePathUnset)
-	}
-
-	tr, err := h.transportNew(h.hidrawPath)
+	state, err := s.pollTransport(ctx, tr)
 	if err != nil {
-		return fmt.Errorf("open hyperx transport: %w", err)
-	}
-	h.mu.Lock()
-	h.transport = tr
-	h.mu.Unlock()
-
-	log.Printf("🎧 HyperX: starting poll loop at %v", hyperxPollInterval)
-	go h.pollLoop()
-	return nil
-}
-
-func (h *HyperXDevice) Stop() error {
-	h.mu.Lock()
-	if !h.stopped {
-		h.stopped = true
-		close(h.stopChan)
-	}
-	h.mu.Unlock()
-	return nil
-}
-
-func (h *HyperXDevice) Close() error {
-	if err := h.Stop(); err != nil {
-		return err
-	}
-	h.mu.Lock()
-	tr := h.transport
-	h.transport = nil
-	h.mu.Unlock()
-	if tr != nil {
-		return tr.Close()
-	}
-	return nil
-}
-
-func (h *HyperXDevice) pollLoop() {
-	// Fire immediately so the tray populates without a 5-second delay on startup.
-	h.pollOnce()
-
-	ticker := time.NewTicker(hyperxPollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-h.stopChan:
-			return
-		case <-ticker.C:
-			h.pollOnce()
+		// Timeouts and garbled replies mean the dongle is there but the
+		// headset isn't answering; anything else is a transport failure
+		// (typically ENODEV after unplug), so reopen on the next poll.
+		if errors.Is(err, errHyperXReadTimeout) || errors.Is(err, ErrHyperXNoValidResponse) {
+			debuglog.Printf("🎧 HyperX: %v", err)
+		} else {
+			s.tr.drop(err)
 		}
 	}
+	return state
 }
 
-func (h *HyperXDevice) pollOnce() {
-	h.mu.RLock()
-	tr := h.transport
-	h.mu.RUnlock()
-	if tr == nil {
-		return
-	}
+func (s *hyperxSource) Close() error {
+	return s.tr.Close()
+}
 
+func (s *hyperxSource) pollTransport(ctx context.Context, tr hidTransport) (protocol.DeviceState, error) {
 	if err := tr.Drain(); err != nil {
-		log.Printf("🎧 HyperX: drain failed: %v", err)
-		h.setDisconnected()
-		return
+		return hyperxDisconnected(), fmt.Errorf("drain: %w", err)
 	}
 
-	resp, err := h.doRound(tr, hyperxSubOnline)
+	resp, err := doHyperXRound(ctx, tr, hyperxSubOnline)
 	if err != nil {
-		log.Printf("🎧 HyperX: online check failed: %v", err)
-		h.setDisconnected()
-		return
+		return hyperxDisconnected(), fmt.Errorf("online check: %w", err)
 	}
 	if resp[3] == 0x01 {
-		// Headset powered off / out of range. Dongle present, but we treat
-		// this as "not connected" per the plan — hide the tray section.
-		h.setDisconnected()
-		return
+		// Headset powered off / out of range. Dongle present, but treat as
+		// not connected so the tray section hides.
+		return hyperxDisconnected(), nil
 	}
 
-	resp, err = h.doRound(tr, hyperxSubCharge)
+	resp, err = doHyperXRound(ctx, tr, hyperxSubCharge)
 	if err != nil {
-		log.Printf("🎧 HyperX: charge check failed: %v", err)
-		h.setDisconnected()
-		return
+		return hyperxDisconnected(), fmt.Errorf("charge check: %w", err)
 	}
 	if resp[3] == 0x01 {
-		h.setCharging()
-		return
+		isCharging := true
+		return protocol.DeviceState{IsConnected: true, IsCharging: &isCharging}, nil
 	}
 
-	resp, err = h.doRound(tr, hyperxSubBattery)
+	resp, err = doHyperXRound(ctx, tr, hyperxSubBattery)
 	if err != nil {
-		log.Printf("🎧 HyperX: battery read failed: %v", err)
-		h.setDisconnected()
-		return
+		return hyperxDisconnected(), fmt.Errorf("battery read: %w", err)
 	}
-	h.setBattery(int(resp[3]))
+	level := int(resp[3])
+	isCharging := false
+	return protocol.DeviceState{IsConnected: true, Battery: &level, IsCharging: &isCharging}, nil
 }
 
-// doRound writes a request and reads the matching response, retrying on
+func hyperxDisconnected() protocol.DeviceState {
+	return protocol.DeviceState{IsConnected: false}
+}
+
+// doHyperXRound writes a request and reads the matching response, retrying on
 // header mismatch (unsolicited input reports that arrived between drain
 // and read). Returns the first response whose header matches.
-func (h *HyperXDevice) doRound(tr hidTransport, subcmd byte) ([]byte, error) {
+func doHyperXRound(ctx context.Context, tr hidTransport, subcmd byte) ([]byte, error) {
 	req := make([]byte, hyperxReportSize)
 	req[0] = hyperxCmdHeader0
 	req[1] = hyperxCmdHeader1
@@ -313,62 +229,34 @@ func (h *HyperXDevice) doRound(tr hidTransport, subcmd byte) ([]byte, error) {
 	}
 
 	resp := make([]byte, hyperxReportSize)
-	for i := 0; i < hyperxHeaderRetries; i++ {
-		n, err := tr.ReadTimeout(resp, hyperxReadTimeout)
+	for range hyperxHeaderRetries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := tr.ReadTimeout(resp, readTimeoutFor(ctx, hyperxReadTimeout))
 		if err != nil {
 			return nil, fmt.Errorf("read subcmd 0x%02X: %w", subcmd, err)
 		}
 		if n < 4 {
-			log.Printf("🎧 HyperX: short response (%d bytes) for 0x%02X, retrying", n, subcmd)
+			debuglog.Printf("🎧 HyperX: short response (%d bytes) for 0x%02X, retrying", n, subcmd)
 			continue
 		}
 		if resp[0] == hyperxCmdHeader0 && resp[1] == hyperxCmdHeader1 && resp[2] == subcmd {
 			return resp, nil
 		}
-		log.Printf("🎧 HyperX: header mismatch for 0x%02X (got %02X %02X %02X), retrying",
+		debuglog.Printf("🎧 HyperX: header mismatch for 0x%02X (got %02X %02X %02X), retrying",
 			subcmd, resp[0], resp[1], resp[2])
 	}
 	return nil, fmt.Errorf("%w for 0x%02X after %d reads", ErrHyperXNoValidResponse, subcmd, hyperxHeaderRetries)
 }
 
-func (h *HyperXDevice) setBattery(level int) {
-	isCharging := false
-	h.setState(protocol.DeviceState{
-		DeviceID:    hyperxDeviceID,
-		DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-		IsConnected: true,
-		Battery:     &level,
-		IsCharging:  &isCharging,
-	})
-	log.Printf("🎧 HyperX: battery %d%%", level)
-}
-
-func (h *HyperXDevice) setCharging() {
-	isCharging := true
-	h.setState(protocol.DeviceState{
-		DeviceID:    hyperxDeviceID,
-		DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-		IsConnected: true,
-		IsCharging:  &isCharging,
-	})
-	log.Printf("🎧 HyperX: charging over USB-C")
-}
-
-func (h *HyperXDevice) setDisconnected() {
-	h.setState(protocol.DeviceState{
-		DeviceID:    hyperxDeviceID,
-		DeviceType:  string(DeviceTypeHyperXCloudAlpha),
-		IsConnected: false,
-	})
-}
-
-func (h *HyperXDevice) setState(newState protocol.DeviceState) {
-	h.mu.Lock()
-	changed := !h.state.Equal(newState)
-	h.state = newState
-	cb := h.onChange
-	h.mu.Unlock()
-	if changed && cb != nil {
-		cb(newState)
+// readTimeoutFor caps a read timeout at the context deadline so a poll never
+// outlives its budget.
+func readTimeoutFor(ctx context.Context, timeout time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			return max(remaining, 0)
+		}
 	}
+	return timeout
 }

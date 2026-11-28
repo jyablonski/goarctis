@@ -1,14 +1,18 @@
 package device
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"sync"
 	"time"
 
+	"github.com/jyablonski/goarctis/pkg/debuglog"
 	"github.com/jyablonski/goarctis/pkg/protocol"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -33,14 +37,23 @@ const (
 	caseBatteryCommand = 0xB7
 
 	gameBudsPollInterval = 5 * time.Second
+	gameBudsPollTimeout  = 5 * time.Second
+
+	// The device occasionally NAKs a write (ETIMEDOUT/EAGAIN), so retry.
+	gameBudsWriteAttempts   = 5
+	gameBudsWriteRetryWait  = 150 * time.Millisecond
+	gameBudsCaseReadTimeout = time.Second
+	// Bounds Close if a blocking Read on a non-pollable node ignores Close.
+	gameBudsReaderExitTimeout = 2 * time.Second
+
+	gameBudsDeviceID   = "steelseries_gamebuds"
+	gameBudsDeviceName = "SteelSeries Arctis GameBuds"
 )
 
 var (
 	ErrNoGameBudsHIDRawDevices = errors.New("no GameBuds hidraw devices found")
 	ErrNoHIDRawDevicesOpened   = errors.New("could not open any hidraw devices")
-	ErrNoDevicesToMonitor      = errors.New("no devices to monitor")
-	ErrFileDescriptorMissing   = errors.New("file descriptor not available")
-	ErrStatusQueryFailed       = errors.New("status query write failed")
+	ErrHIDWriteFailed          = errors.New("hidraw write failed")
 )
 
 type FileSystem interface {
@@ -76,418 +89,388 @@ func (fs RealFileSystem) OpenFile(name string, flag int, perm os.FileMode) (io.R
 	return os.OpenFile(name, flag, perm)
 }
 
-type deviceInfo struct {
+// hidrawFile is the writable view of an opened hidraw node (*os.File in
+// production). Read deadlines work because hidraw supports poll, so Go
+// registers the fd with its runtime poller.
+type hidrawFile interface {
+	io.ReadWriteCloser
+	SetReadDeadline(t time.Time) error
+}
+
+type gameBudsInterface struct {
 	file   io.ReadCloser
+	writer hidrawFile // nil when only read-only access was possible
 	path   string
-	number int
-	fd     *os.File
 }
 
-type HIDRawManager struct {
-	devices    []deviceInfo
-	caseDevice *deviceInfo
-	protocol   *protocol.Handler
-	stopChan   chan struct{}
-	fs         FileSystem
-	deviceID   string
-	deviceName string
-	onChange   func(protocol.DeviceState)
+// gameBudsSession is one open set of dongle interfaces plus the read
+// goroutines draining them. It is replaced wholesale on unplug/replug, with a
+// fresh protocol handler so no stale earbud state survives a reconnect.
+type gameBudsSession struct {
+	interfaces []gameBudsInterface
+	handler    *protocol.Handler
+	wg         sync.WaitGroup
+
+	lostOnce sync.Once
+	lost     chan struct{}
+	lostErr  error
 }
 
-func NewHIDRawManager() *HIDRawManager {
-	return &HIDRawManager{
-		protocol:   protocol.NewHandler(),
-		stopChan:   make(chan struct{}),
-		fs:         RealFileSystem{},
-		deviceID:   "steelseries_gamebuds",
-		deviceName: "SteelSeries Arctis GameBuds",
+func (s *gameBudsSession) markLost(err error) {
+	s.lostOnce.Do(func() {
+		s.lostErr = err
+		close(s.lost)
+	})
+}
+
+func (s *gameBudsSession) lostError() error {
+	select {
+	case <-s.lost:
+		return s.lostErr
+	default:
+		return nil
 	}
 }
 
-func NewHIDRawManagerWithFS(fs FileSystem) *HIDRawManager {
-	return &HIDRawManager{
-		protocol:   protocol.NewHandler(),
-		stopChan:   make(chan struct{}),
-		fs:         fs,
-		deviceID:   "steelseries_gamebuds",
-		deviceName: "SteelSeries Arctis GameBuds",
-	}
-}
-
-func (m *HIDRawManager) FindDevices() error {
-	matches, err := findHIDRawDevices(m.fs, VendorID, ProductID)
-	if err != nil {
-		return fmt.Errorf("failed to read hidraw devices: %w", err)
-	}
-
-	hidrawPaths := make([]string, 0, len(matches))
-	for _, match := range matches {
-		hidrawPaths = append(hidrawPaths, match.Path)
-		log.Printf("Found GameBuds HID interface: %s (interface %s)", match.Path, match.InterfaceNumber)
-	}
-
-	for _, match := range matches {
-		if match.InterfaceNumber == "03" {
-			log.Printf("Interface %s (%s) is typically the status report interface", match.InterfaceNumber, match.Path)
+// control returns the first writable interface (the FFC0 control channel on
+// interface 03), where status queries are written and replies are read.
+func (s *gameBudsSession) control() *gameBudsInterface {
+	for i := range s.interfaces {
+		if s.interfaces[i].writer != nil {
+			return &s.interfaces[i]
 		}
 	}
-
-	if len(hidrawPaths) == 0 {
-		return ErrNoGameBudsHIDRawDevices
-	}
-
-	// Note: On some systems (like Arch Linux), devices may need to be opened in read-write mode
-	// to receive certain HID reports. Try read-write first, fall back to read-only if that fails.
-	for i, path := range hidrawPaths {
-		var f io.ReadCloser
-		var err error
-
-		f, err = m.fs.OpenFile(path, os.O_RDWR, 0)
-		if err != nil {
-			log.Printf("Could not open %s in read-write mode, trying read-only: %v", path, err)
-			f, err = m.fs.OpenFile(path, os.O_RDONLY, 0)
-			if err != nil {
-				log.Printf("Warning: Could not open %s: %v", path, err)
-				continue
-			}
-			log.Printf("Opened %s in read-only mode (device index %d) - feature reports disabled", path, i)
-		} else {
-			log.Printf("Opened %s in read-write mode (device index %d) - feature reports enabled", path, i)
-		}
-
-		var fd *os.File
-		if realFile, ok := f.(*os.File); ok {
-			fd = realFile
-		}
-
-		m.devices = append(m.devices, deviceInfo{
-			file:   f,
-			path:   path,
-			number: i,
-			fd:     fd,
-		})
-		log.Printf("Device %d ready - reports may only come on events like earbud removal/placement or ANC mode changes", i)
-	}
-
-	if len(m.devices) == 0 {
-		return ErrNoHIDRawDevicesOpened
-	}
-
-	log.Printf("Successfully opened %d HID interfaces", len(m.devices))
-
-	m.findCaseDevice()
-
 	return nil
 }
 
-// findCaseDevice locates and opens the charging case's control interface, if
-// the case is currently plugged into USB. The case is optional: failure to find
-// it is not an error (it simply means case battery is unavailable).
-func (m *HIDRawManager) findCaseDevice() {
-	matches, err := findHIDRawDevices(m.fs, VendorID, CaseProductID)
+func (s *gameBudsSession) readLoop(iface gameBudsInterface) {
+	defer s.wg.Done()
+	buf := make([]byte, 64)
+	for {
+		// GameBuds input reports are event-driven (ANC change, earbud
+		// removal) plus replies to our 0xB0 query, so this mostly blocks.
+		n, err := iface.file.Read(buf)
+		if err != nil {
+			if !errors.Is(err, os.ErrClosed) {
+				s.markLost(fmt.Errorf("read %s: %w", iface.path, err))
+			}
+			return
+		}
+		if n == 0 {
+			continue
+		}
+		data := make([]byte, n)
+		copy(data, buf[:n])
+		debuglog.Printf("🎧 GameBuds: report from %s: %x", iface.path, data)
+		if err := s.handler.ParseReport(data); err != nil {
+			log.Printf("🎧 GameBuds: failed to parse HID report: %v", err)
+		}
+	}
+}
+
+// close closes every interface (unblocking the read goroutines) and waits for
+// them to exit so no stale reader publishes after a new session starts.
+func (s *gameBudsSession) close() error {
+	var errs []error
+	for _, iface := range s.interfaces {
+		if err := iface.file.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close %s: %w", iface.path, err))
+		}
+	}
+
+	exited := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(gameBudsReaderExitTimeout):
+		log.Printf("🎧 GameBuds: read goroutines did not exit after close")
+	}
+	return errors.Join(errs...)
+}
+
+// NewGameBudsDevice monitors the SteelSeries Arctis GameBuds dongle and, when
+// plugged into USB, its charging case. Both are re-discovered while absent.
+func NewGameBudsDevice() *PolledDevice {
+	return newPolledDevice(gameBudsDeviceID, gameBudsDeviceName, DeviceTypeSteelSeriesGameBuds,
+		gameBudsPollInterval, gameBudsPollTimeout, newGameBudsSource(RealFileSystem{}))
+}
+
+type gameBudsSource struct {
+	fs     FileSystem
+	notify func()
+
+	// session is replaced only by the poll goroutine, but read by Current
+	// from read goroutines, so swaps go through sessionMu.
+	sessionMu sync.Mutex
+	session   *gameBudsSession
+
+	caseFile hidrawFile
+	casePath string
+	// Set if the case node can't take read deadlines; an unbounded read is
+	// not allowed, so case polling is turned off for the process lifetime.
+	caseDisabled bool
+
+	presence     presenceLog
+	casePresence presenceLog
+
+	writeRetryWait  time.Duration
+	caseReadTimeout time.Duration
+}
+
+func newGameBudsSource(fs FileSystem) *gameBudsSource {
+	return &gameBudsSource{
+		fs:              fs,
+		presence:        presenceLog{name: "🎧 GameBuds"},
+		casePresence:    presenceLog{name: "🎧 GameBuds case"},
+		writeRetryWait:  gameBudsWriteRetryWait,
+		caseReadTimeout: gameBudsCaseReadTimeout,
+	}
+}
+
+func (g *gameBudsSource) setNotifier(notify func()) {
+	g.notify = notify
+}
+
+// Current is the latest earbud state, or disconnected with no open session.
+func (g *gameBudsSource) Current() protocol.DeviceState {
+	g.sessionMu.Lock()
+	session := g.session
+	g.sessionMu.Unlock()
+	if session == nil {
+		return protocol.DeviceState{}
+	}
+	return session.handler.GetState()
+}
+
+func (g *gameBudsSource) setSession(session *gameBudsSession) {
+	g.sessionMu.Lock()
+	g.session = session
+	g.sessionMu.Unlock()
+}
+
+func (g *gameBudsSource) Poll(ctx context.Context) protocol.DeviceState {
+	if g.session != nil {
+		if err := g.session.lostError(); err != nil {
+			if closeErr := g.closeSession(); closeErr != nil {
+				debuglog.Printf("🎧 GameBuds: close lost session: %v", closeErr)
+			}
+			g.presence.missing(err)
+		}
+	}
+	if g.session == nil {
+		session, err := g.openSession()
+		if err != nil {
+			g.presence.missing(err)
+			if closeErr := g.closeCase(); closeErr != nil {
+				debuglog.Printf("🎧 GameBuds: close case: %v", closeErr)
+			}
+			return protocol.DeviceState{}
+		}
+		g.setSession(session)
+		g.presence.found(fmt.Sprintf("%d HID interface(s)", len(session.interfaces)))
+	}
+
+	if ctrl := g.session.control(); ctrl != nil {
+		if err := writeWithRetry(ctx, ctrl.writer, gameBudsCommand(statusQueryCommand), g.writeRetryWait); err != nil {
+			if isDeviceGone(err) {
+				g.session.markLost(err)
+			} else if ctx.Err() == nil {
+				log.Printf("🎧 GameBuds: %v", err)
+			}
+		}
+	} else {
+		debuglog.Printf("🎧 GameBuds: no writable interface; relying on unsolicited reports")
+	}
+
+	g.pollCase(ctx)
+	return g.session.handler.GetState()
+}
+
+func (g *gameBudsSource) Close() error {
+	var errs []error
+	if err := g.closeSession(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := g.closeCase(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (g *gameBudsSource) closeSession() error {
+	if g.session == nil {
+		return nil
+	}
+	session := g.session
+	g.setSession(nil)
+	return session.close()
+}
+
+func (g *gameBudsSource) openSession() (*gameBudsSession, error) {
+	matches, err := findHIDRawDevices(g.fs, VendorID, ProductID)
 	if err != nil {
-		log.Printf("🎧 GameBuds: case lookup failed: %v", err)
+		return nil, fmt.Errorf("read hidraw devices: %w", err)
+	}
+	if len(matches) == 0 {
+		return nil, ErrNoGameBudsHIDRawDevices
+	}
+
+	session := &gameBudsSession{handler: protocol.NewHandler(), lost: make(chan struct{})}
+	session.handler.SetOnChange(func(protocol.DeviceState) {
+		if g.notify != nil {
+			g.notify()
+		}
+	})
+
+	for _, match := range matches {
+		// Some systems (e.g. Arch) only deliver certain reports when the node
+		// is opened read-write, so prefer that and fall back to read-only.
+		f, err := g.fs.OpenFile(match.Path, os.O_RDWR, 0)
+		if err != nil {
+			debuglog.Printf("🎧 GameBuds: open %s read-write failed, trying read-only: %v", match.Path, err)
+			f, err = g.fs.OpenFile(match.Path, os.O_RDONLY, 0)
+			if err != nil {
+				log.Printf("🎧 GameBuds: could not open %s: %v", match.Path, err)
+				continue
+			}
+		}
+		writer, _ := f.(hidrawFile)
+		session.interfaces = append(session.interfaces, gameBudsInterface{file: f, writer: writer, path: match.Path})
+		debuglog.Printf("🎧 GameBuds: opened %s (interface %s, writable=%v)", match.Path, match.InterfaceNumber, writer != nil)
+	}
+	if len(session.interfaces) == 0 {
+		return nil, ErrNoHIDRawDevicesOpened
+	}
+
+	for _, iface := range session.interfaces {
+		session.wg.Add(1)
+		go session.readLoop(iface)
+	}
+	return session, nil
+}
+
+// pollCase queries the charging case when it is plugged into USB. Unlike the
+// dongle, the case answers synchronously on the same interface and emits no
+// unsolicited reports, so the reply is read here with a deadline.
+func (g *gameBudsSource) pollCase(ctx context.Context) {
+	if g.caseDisabled || (g.caseFile == nil && !g.openCase()) {
 		return
 	}
 
+	if err := writeWithRetry(ctx, g.caseFile, gameBudsCommand(caseBatteryCommand), g.writeRetryWait); err != nil {
+		g.handleCaseError(fmt.Errorf("case battery query: %w", err))
+		return
+	}
+
+	if err := g.caseFile.SetReadDeadline(time.Now().Add(g.caseReadTimeout)); err != nil {
+		if errors.Is(err, os.ErrNoDeadline) {
+			log.Printf("🎧 GameBuds: %s does not support read deadlines; case battery disabled", g.casePath)
+			g.caseDisabled = true
+			_ = g.closeCase()
+			return
+		}
+		g.handleCaseError(fmt.Errorf("set case read deadline: %w", err))
+		return
+	}
+	reply := make([]byte, 64)
+	n, err := g.caseFile.Read(reply)
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			debuglog.Printf("🎧 GameBuds: case battery reply timed out")
+			return
+		}
+		g.handleCaseError(fmt.Errorf("case battery read: %w", err))
+		return
+	}
+
+	// Reply is b7 00 00 <battery> ...
+	if n >= 4 && reply[0] == caseBatteryCommand {
+		g.session.handler.SetDockBattery(int(reply[3]))
+	}
+}
+
+func (g *gameBudsSource) openCase() bool {
+	matches, err := findHIDRawDevices(g.fs, VendorID, CaseProductID)
+	if err != nil {
+		debuglog.Printf("🎧 GameBuds: case lookup failed: %v", err)
+		return false
+	}
 	for _, match := range matches {
 		if match.InterfaceNumber != caseControlInterface {
 			continue
 		}
-
-		f, err := m.fs.OpenFile(match.Path, os.O_RDWR, 0)
+		f, err := g.fs.OpenFile(match.Path, os.O_RDWR, 0)
 		if err != nil {
-			log.Printf("🎧 GameBuds: could not open case control interface %s: %v", match.Path, err)
-			return
+			g.casePresence.missing(err)
+			return false
 		}
+		file, ok := f.(hidrawFile)
+		if !ok {
+			_ = f.Close()
+			g.casePresence.missing(fmt.Errorf("%s is not writable", match.Path))
+			return false
+		}
+		g.caseFile, g.casePath = file, match.Path
+		g.casePresence.found("control interface at " + match.Path)
+		return true
+	}
+	return false
+}
 
-		fd, _ := f.(*os.File)
-		m.caseDevice = &deviceInfo{file: f, path: match.Path, fd: fd}
-		log.Printf("🎧 GameBuds: found charging case control interface at %s", match.Path)
+// handleCaseError drops the case on unplug-class errors and clears its
+// battery so the tray doesn't keep showing a stale reading.
+func (g *gameBudsSource) handleCaseError(err error) {
+	if !isDeviceGone(err) {
+		log.Printf("🎧 GameBuds: %v", err)
 		return
 	}
-}
-
-func (m *HIDRawManager) GetID() string {
-	return m.deviceID
-}
-
-func (m *HIDRawManager) GetName() string {
-	return m.deviceName
-}
-
-func (m *HIDRawManager) GetType() DeviceType {
-	return DeviceTypeSteelSeriesGameBuds
-}
-
-func (m *HIDRawManager) SetOnStateChange(callback func(protocol.DeviceState)) {
-	m.onChange = callback
-	m.protocol.SetOnChange(func(state protocol.DeviceState) {
-		state.DeviceID = m.deviceID
-		state.DeviceType = string(DeviceTypeSteelSeriesGameBuds)
-		if m.onChange != nil {
-			m.onChange(state)
-		}
-	})
-}
-
-func (m *HIDRawManager) Start() error {
-	if len(m.devices) == 0 {
-		return ErrNoDevicesToMonitor
-	}
-
-	log.Printf("Monitoring %d HID interfaces...", len(m.devices))
-
-	initialState := m.GetState()
-	log.Printf("🎧 GameBuds: Sending initial state update (DeviceID: %s, DeviceType: %s, IsConnected: %v)",
-		initialState.DeviceID, initialState.DeviceType, initialState.IsConnected)
-	if m.protocol != nil {
-		state := m.protocol.GetState()
-		state.DeviceID = m.deviceID
-		state.DeviceType = string(DeviceTypeSteelSeriesGameBuds)
-		if m.onChange != nil {
-			m.onChange(state)
-		}
-	}
-
-	for _, deviceInfo := range m.devices {
-		info := deviceInfo
-
-		go func() {
-			buf := make([]byte, 64)
-			log.Printf("🎧 GameBuds: Started reading goroutine for device %d (%s) - waiting for HID reports...", info.number, info.path)
-			log.Printf("🎧 GameBuds: Tip: Try removing/placing earbuds or changing ANC mode to trigger reports")
-			log.Printf("🎧 GameBuds: Device %d is in blocking read mode - will wait for data from device", info.number)
-
-			lastLogTime := time.Now()
-			readCount := 0
-			firstRead := true
-
-			for {
-				select {
-				case <-m.stopChan:
-					log.Printf("🎧 GameBuds: Stopping read goroutine for device %d (%s) - processed %d reports", info.number, info.path, readCount)
-					return
-				default:
-					// Read is blocking - will wait until device sends data
-					// GameBuds typically only sends reports when events occur (ANC mode change, earbud removal, etc.)
-					if firstRead {
-						log.Printf("🎧 GameBuds: Device %d entering blocking read (this is normal - waiting for device to send data)...", info.number)
-						firstRead = false
-					}
-					n, err := info.file.Read(buf)
-					if err != nil {
-						if err != io.EOF {
-							log.Printf("🎧 GameBuds: Read error on device %d (%s): %v", info.number, info.path, err)
-						}
-						time.Sleep(100 * time.Millisecond)
-						continue
-					}
-
-					if n > 0 {
-						readCount++
-						data := make([]byte, n)
-						copy(data, buf[:n])
-						log.Printf("🎧 GameBuds: ✅ Received HID report #%d from device %d (%s): reportID=0x%02X, data=%x", readCount, info.number, info.path, data[0], data)
-						m.parseReport(data)
-						lastLogTime = time.Now()
-					} else {
-						if time.Since(lastLogTime) > 30*time.Second {
-							log.Printf("🎧 GameBuds: Device %d (%s) still waiting for reports (try changing ANC mode or removing earbuds)", info.number, info.path)
-							lastLogTime = time.Now()
-						}
-					}
-				}
-			}
-		}()
-	}
-
-	// Start polling after the read goroutines so their replies are picked up.
-	m.startPollingGoroutine()
-	m.startCasePolling()
-
-	return nil
-}
-
-func (m *HIDRawManager) parseReport(data []byte) {
-	if err := m.protocol.ParseReport(data); err != nil {
-		log.Printf("🎧 GameBuds: failed to parse HID report: %v", err)
+	g.casePresence.missing(err)
+	_ = g.closeCase()
+	if g.session != nil {
+		g.session.handler.ClearDockBattery()
 	}
 }
 
-func (m *HIDRawManager) GetState() protocol.DeviceState {
-	state := m.protocol.GetState()
-	state.DeviceID = m.deviceID
-	state.DeviceType = string(DeviceTypeSteelSeriesGameBuds)
-	return state
-}
-
-func (m *HIDRawManager) IsConnected() bool {
-	return len(m.devices) > 0
-}
-
-func (m *HIDRawManager) Stop() error {
-	select {
-	case <-m.stopChan:
-	default:
-		close(m.stopChan)
-	}
-	return nil
-}
-
-// controlDevice returns the first writable interface (the FFC0 control channel
-// on interface 03), which is where status queries are written and from which
-// the dongle's status reports are read.
-func (m *HIDRawManager) controlDevice() *deviceInfo {
-	for i := range m.devices {
-		if m.devices[i].fd != nil {
-			return &m.devices[i]
-		}
-	}
-	return nil
-}
-
-// writeStatusQuery writes the 0xB0 status command to the control interface. The
-// dongle replies with a 0xB0 input report that the read goroutine parses. The
-// device occasionally NAKs a write (ETIMEDOUT/EAGAIN), so retry a few times.
-func (m *HIDRawManager) writeStatusQuery(fd *os.File) error {
-	if fd == nil {
-		return ErrFileDescriptorMissing
-	}
-
-	buf := make([]byte, 64)
-	buf[0] = 0x00 // report number (device uses unnumbered reports)
-	buf[1] = statusQueryCommand
-
-	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		if _, err := fd.Write(buf); err != nil {
-			lastErr = err
-			time.Sleep(150 * time.Millisecond)
-			continue
-		}
+func (g *gameBudsSource) closeCase() error {
+	if g.caseFile == nil {
 		return nil
 	}
-	return fmt.Errorf("%w: %v", ErrStatusQueryFailed, lastErr)
+	err := g.caseFile.Close()
+	g.caseFile, g.casePath = nil, ""
+	return err
 }
 
-// startPollingGoroutine periodically asks the dongle for a status report by
-// writing the 0xB0 command to the control interface. The reply arrives as an
-// input report and is handled by the read goroutine started in Start.
-func (m *HIDRawManager) startPollingGoroutine() {
-	pollDevice := m.controlDevice()
-	if pollDevice == nil {
-		log.Printf("🎧 GameBuds: No writable device found - cannot poll for status")
-		return
-	}
-
-	log.Printf("🎧 GameBuds: Polling status on device %d (%s) every %v", pollDevice.number, pollDevice.path, gameBudsPollInterval)
-
-	// Send an immediate query so the tray populates without waiting a full tick.
-	if err := m.writeStatusQuery(pollDevice.fd); err != nil {
-		log.Printf("🎧 GameBuds: Initial status query failed: %v", err)
-	}
-
-	go func() {
-		ticker := time.NewTicker(gameBudsPollInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-m.stopChan:
-				log.Printf("🎧 GameBuds: Stopping polling goroutine")
-				return
-			case <-ticker.C:
-				if err := m.writeStatusQuery(pollDevice.fd); err != nil {
-					log.Printf("🎧 GameBuds: Status query failed: %v", err)
-				}
-			}
-		}
-	}()
-}
-
-// startCasePolling polls the charging case (when plugged in) for its battery
-// level. Unlike the dongle, the case answers synchronously: we write the 0xB7
-// query and read the reply on the same goroutine, since the case interface does
-// not emit unsolicited reports.
-func (m *HIDRawManager) startCasePolling() {
-	if m.caseDevice == nil || m.caseDevice.fd == nil {
-		return
-	}
-
-	fd := m.caseDevice.fd
-	log.Printf("🎧 GameBuds: Polling charging case battery on %s every %v", m.caseDevice.path, gameBudsPollInterval)
-
-	m.queryCaseBattery(fd)
-
-	go func() {
-		ticker := time.NewTicker(gameBudsPollInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-m.stopChan:
-				log.Printf("🎧 GameBuds: Stopping case polling goroutine")
-				return
-			case <-ticker.C:
-				m.queryCaseBattery(fd)
-			}
-		}
-	}()
-}
-
-// queryCaseBattery writes the case battery query and reads the reply. The case
-// reply is b7 00 00 <battery> ..., so byte 3 carries the percentage.
-func (m *HIDRawManager) queryCaseBattery(fd *os.File) {
+func gameBudsCommand(cmd byte) []byte {
 	buf := make([]byte, 64)
-	buf[0] = 0x00
-	buf[1] = caseBatteryCommand
-
-	var writeErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		if _, err := fd.Write(buf); err != nil {
-			writeErr = err
-			time.Sleep(150 * time.Millisecond)
-			continue
-		}
-		writeErr = nil
-		break
-	}
-	if writeErr != nil {
-		log.Printf("🎧 GameBuds: case battery query failed: %v", writeErr)
-		return
-	}
-
-	reply := make([]byte, 64)
-	n, err := fd.Read(reply)
-	if err != nil {
-		if err != io.EOF {
-			log.Printf("🎧 GameBuds: case battery read failed: %v", err)
-		}
-		return
-	}
-
-	if n >= 4 && reply[0] == caseBatteryCommand {
-		battery := int(reply[3])
-		log.Printf("🔋 GameBuds case battery: %d%%", battery)
-		m.protocol.SetDockBattery(battery)
-	}
+	buf[0] = 0x00 // report number (device uses unnumbered reports)
+	buf[1] = cmd
+	return buf
 }
 
-func (m *HIDRawManager) Close() error {
-	var errs []error
-	if err := m.Stop(); err != nil {
-		errs = append(errs, err)
-	}
-	for _, devInfo := range m.devices {
-		if err := devInfo.file.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close %s: %w", devInfo.path, err))
+func writeWithRetry(ctx context.Context, w io.Writer, buf []byte, retryWait time.Duration) error {
+	var lastErr error
+	for attempt := range gameBudsWriteAttempts {
+		_, err := w.Write(buf)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if isDeviceGone(err) {
+			break
+		}
+		if attempt < gameBudsWriteAttempts-1 && !sleepCtx(ctx, retryWait) {
+			return ctx.Err()
 		}
 	}
-	if m.caseDevice != nil && m.caseDevice.file != nil {
-		if err := m.caseDevice.file.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("close %s: %w", m.caseDevice.path, err))
-		}
-	}
-	return errors.Join(errs...)
+	return fmt.Errorf("%w (command 0x%02X): %w", ErrHIDWriteFailed, buf[1], lastErr)
+}
+
+// isDeviceGone reports errors meaning the hidraw node vanished (unplug) or was
+// closed underneath us, so it must be reopened rather than retried.
+func isDeviceGone(err error) bool {
+	return errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EIO) || errors.Is(err, unix.ENOENT) ||
+		errors.Is(err, unix.EBADF) || errors.Is(err, os.ErrClosed) || errors.Is(err, io.EOF)
 }

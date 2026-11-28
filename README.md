@@ -16,6 +16,7 @@ Supported sources:
 
 - SteelSeries Arctis GameBuds over hidraw
 - HyperX Cloud Alpha Wireless over hidraw
+- Razer Hammerhead V3 HyperSpeed earbuds over hidraw (experimental; OpenRazer does not support them)
 - Razer wireless devices through OpenRazer, with a tray warning when OpenRazer stops reporting battery data
 - Docker containers through the Docker CLI
 - CPU and memory through Linux procfs
@@ -67,6 +68,7 @@ sudo pacman -S libayatana-appindicator gtk3 pkgconf
 - Linux desktop environment with AppIndicator support
 - **GameBuds:** SteelSeries Arctis GameBuds connected via USB dongle
 - **HyperX Cloud Alpha Wireless:** connected via its 2.4 GHz USB dongle. The hidraw node is owned by `root:plugdev` — the user running goarctis must be in the `plugdev` group (`sudo usermod -aG plugdev $USER`, then log out and back in).
+- **Razer Hammerhead V3 HyperSpeed:** connected via its HyperSpeed USB dongle (`1532:0a61`), earbuds in HyperSpeed mode (not Bluetooth). Same `plugdev` hidraw requirement as HyperX. Shows per-earbud battery and ANC mode; case battery is not available.
 - **Razer devices:** [OpenRazer](https://openrazer.github.io/) daemon installed and running for battery percentages. If a Razer HID device is present but OpenRazer is unavailable or not reporting battery data, goarctis shows a tray warning instead.
 - **Docker monitoring:** Docker CLI available in `PATH`
 - **CPU/memory monitoring:** Linux `/proc` mounted normally
@@ -75,17 +77,17 @@ sudo pacman -S libayatana-appindicator gtk3 pkgconf
 
 ## Usage
 
-| Flag                  | Description                                              | Example                             |
-| --------------------- | -------------------------------------------------------- | ----------------------------------- |
-| `--version`           | Print version and exit                                   | `goarctis --version`                |
-| `--self-update`       | Update to the latest release and restart the service     | `goarctis --self-update`            |
-| `--disable-gamebuds`  | Skip GameBuds monitoring                                 | `goarctis --disable-gamebuds`       |
-| `--disable-razer`     | Skip Razer device monitoring                             | `goarctis --disable-razer`          |
-| `--disable-hyperx`    | Skip HyperX Cloud Alpha Wireless monitoring              | `goarctis --disable-hyperx`         |
-| `--disable-system`    | Skip CPU, memory, and temperature monitoring             | `goarctis --disable-system`         |
-| `--gpu-thermal-guard` | Auto-reduce NVIDIA GPU power limit when hot (needs root) | `sudo goarctis --gpu-thermal-guard` |
+| Flag                  | Description                                                                            | Example                              |
+| --------------------- | -------------------------------------------------------------------------------------- | ------------------------------------ |
+| `--version`           | Print version and exit                                                                 | `goarctis --version`                 |
+| `--self-update`       | Update to the latest release and restart the service                                   | `goarctis --self-update`             |
+| `--disable`           | Comma-separated sources to skip: `gamebuds`, `hyperx`, `hammerhead`, `razer`, `system` | `goarctis --disable=gamebuds,hyperx` |
+| `--debug`             | Log every device report and poll (verbose; for troubleshooting)                        | `goarctis --debug`                   |
+| `--gpu-thermal-guard` | Auto-reduce NVIDIA GPU power limit when hot (needs root)                               | `sudo goarctis --gpu-thermal-guard`  |
 
-Disabled sections are completely hidden from the tray dropdown menu.
+Disabled sections are completely hidden from the tray dropdown menu. The older per-source flags (`--disable-gamebuds`, `--disable-razer`, and so on) still work but are deprecated.
+
+Devices don't need to be connected when goarctis starts. Each enabled source keeps checking for its hardware, so plugging a dongle in later (or unplugging and replugging it) is picked up within a few seconds, and absent devices are hidden from the tray.
 
 Use `goarctis --help` for all available flags.
 

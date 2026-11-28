@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"reflect"
@@ -203,11 +204,8 @@ func TestNewTrayManager(t *testing.T) {
 	if manager.mStatus != nil {
 		t.Error("mStatus should be nil before Initialize")
 	}
-	if manager.gameBudsMenu != nil {
-		t.Error("gameBudsMenu should be nil before Initialize")
-	}
-	if manager.razerMenu != nil {
-		t.Error("razerMenu should be nil before Initialize")
+	if len(manager.sections) != 0 {
+		t.Error("no device sections should exist before Initialize")
 	}
 	if manager.mQuit != nil {
 		t.Error("mQuit should be nil before Initialize")
@@ -596,79 +594,6 @@ func TestNewTrayManager_DockerFields(t *testing.T) {
 	}
 }
 
-func TestTrayConfig_Defaults(t *testing.T) {
-	cfg := TrayConfig{}
-
-	if cfg.DisableGameBuds {
-		t.Error("DisableGameBuds should default to false")
-	}
-	if cfg.DisableRazer {
-		t.Error("DisableRazer should default to false")
-	}
-	if cfg.DisableHyperX {
-		t.Error("DisableHyperX should default to false")
-	}
-	if cfg.DisableSystem {
-		t.Error("DisableSystem should default to false")
-	}
-}
-
-func TestTrayManager_DisabledGameBuds_NilGuard(t *testing.T) {
-	manager := NewTrayManager()
-
-	leftBattery := 80
-	rightBattery := 70
-	state := protocol.DeviceState{
-		DeviceID:     "steelseries_gamebuds",
-		DeviceType:   "steelseries_gamebuds",
-		LeftBattery:  &leftBattery,
-		RightBattery: &rightBattery,
-		IsConnected:  true,
-	}
-
-	manager.updateGameBuds(state)
-
-	if manager.gameBudsMenu != nil {
-		t.Error("gameBudsMenu should remain nil when disabled")
-	}
-}
-
-func TestTrayManager_DisabledRazer_NilGuard(t *testing.T) {
-	manager := NewTrayManager()
-
-	battery := 70
-	state := protocol.DeviceState{
-		DeviceID:    "razer-device",
-		DeviceType:  protocol.DeviceTypeRazer,
-		Battery:     &battery,
-		IsConnected: true,
-	}
-
-	manager.updateRazer(state)
-
-	if manager.razerMenu != nil {
-		t.Error("razerMenu should remain nil when disabled")
-	}
-}
-
-func TestTrayManager_DisabledHyperX_NilGuard(t *testing.T) {
-	manager := NewTrayManager()
-
-	battery := 70
-	state := protocol.DeviceState{
-		DeviceID:    "hyperx_cloud_alpha_wireless",
-		DeviceType:  protocol.DeviceTypeHyperXCloudAlpha,
-		Battery:     &battery,
-		IsConnected: true,
-	}
-
-	manager.updateHyperX(state)
-
-	if manager.hyperxMenu != nil {
-		t.Error("hyperxMenu should remain nil when disabled")
-	}
-}
-
 func TestSystemFormatting(t *testing.T) {
 	normal := system.State{
 		Available:        true,
@@ -765,6 +690,10 @@ func TestSystemFormatting_UnknownValues(t *testing.T) {
 	}
 }
 
+func boolPtr(v bool) *bool {
+	return &v
+}
+
 func intPtr(v int) *int {
 	return &v
 }
@@ -779,4 +708,180 @@ func uint64Ptr(v uint64) *uint64 {
 
 func earbudStatusPtr(v protocol.EarbudStatus) *protocol.EarbudStatus {
 	return &v
+}
+
+func TestHammerheadTrayTitleAndTooltip(t *testing.T) {
+	anc := protocol.ANCTransparency
+	tests := []struct {
+		name        string
+		state       protocol.DeviceState
+		wantTitle   string
+		wantTooltip string
+	}{
+		{
+			name: "both earbuds uses lowest",
+			state: protocol.DeviceState{
+				DeviceType: protocol.DeviceTypeRazerHammerhead, IsConnected: true,
+				LeftBattery: intPtr(80), RightBattery: intPtr(65), ANCMode: &anc,
+			},
+			wantTitle:   "🎧65%",
+			wantTooltip: "Hammerhead: L:80% | R:65% | ANC:Transparency",
+		},
+		{
+			name: "single earbud",
+			state: protocol.DeviceState{
+				DeviceType: protocol.DeviceTypeRazerHammerhead, IsConnected: true,
+				LeftBattery: intPtr(42),
+			},
+			wantTitle:   "🎧42%",
+			wantTooltip: "Hammerhead: L:42% | R:-- | ANC:Unknown",
+		},
+		{
+			name: "connected without battery shows no title",
+			state: protocol.DeviceState{
+				DeviceType: protocol.DeviceTypeRazerHammerhead, IsConnected: true,
+			},
+			wantTitle:   "",
+			wantTooltip: "Hammerhead: L:-- | R:-- | ANC:Unknown",
+		},
+		{
+			name: "disconnected is hidden",
+			state: protocol.DeviceState{
+				DeviceType: protocol.DeviceTypeRazerHammerhead, LeftBattery: intPtr(50),
+			},
+			wantTitle:   "",
+			wantTooltip: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := deviceTrayTitle(tt.state); got != tt.wantTitle {
+				t.Errorf("deviceTrayTitle() = %q, want %q", got, tt.wantTitle)
+			}
+			if got := deviceTrayTooltip(tt.state); got != tt.wantTooltip {
+				t.Errorf("deviceTrayTooltip() = %q, want %q", got, tt.wantTooltip)
+			}
+		})
+	}
+}
+
+func TestBuildTrayTitleParts_HammerheadOrder(t *testing.T) {
+	devices := map[string]protocol.DeviceState{
+		"razer": {DeviceType: protocol.DeviceTypeRazer, IsConnected: true, Battery: intPtr(33)},
+		"hammerhead": {
+			DeviceType: protocol.DeviceTypeRazerHammerhead, IsConnected: true,
+			LeftBattery: intPtr(90), RightBattery: intPtr(88),
+		},
+		"hyperx": {DeviceType: protocol.DeviceTypeHyperXCloudAlpha, IsConnected: true, Battery: intPtr(79)},
+	}
+
+	got := buildTrayTitleParts(devices, docker.DockerState{}, system.State{})
+	expected := []string{"🎧79%", "🎧88%", "🖱️33%"}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("buildTrayTitleParts() = %#v, want %#v", got, expected)
+	}
+}
+
+func TestFormatEarbudAndANCMenuTitles(t *testing.T) {
+	if got := formatEarbudBatteryMenuTitle("Left", nil); got != "  🎧 Left: --" {
+		t.Errorf("nil battery = %q", got)
+	}
+	if got := formatEarbudBatteryMenuTitle("Right", intPtr(90)); got != fmt.Sprintf("  %s Right: 90%%", getBatteryIcon(90)) {
+		t.Errorf("battery 90 = %q", got)
+	}
+	if got := formatANCMenuTitle(nil); got != "  ANC: Unknown" {
+		t.Errorf("nil ANC = %q", got)
+	}
+	active := protocol.ANCActive
+	if got := formatANCMenuTitle(&active); got != "  🔇 ANC: Active Noise Cancellation" {
+		t.Errorf("active ANC = %q", got)
+	}
+}
+
+func TestDeviceSections_TableIsConsistent(t *testing.T) {
+	seen := map[string]bool{}
+	for _, spec := range deviceSections {
+		if seen[spec.deviceType] {
+			t.Fatalf("duplicate section for %s", spec.deviceType)
+		}
+		seen[spec.deviceType] = true
+		if spec.header == "" || spec.visible == nil || spec.lines == nil || spec.trayTitle == nil || spec.tooltipText == nil {
+			t.Fatalf("section %s is missing fields", spec.deviceType)
+		}
+		// Every renderable state must fit the pre-allocated line slots.
+		full := protocol.DeviceState{
+			DeviceType: spec.deviceType, IsConnected: true,
+			Battery: intPtr(50), LeftBattery: intPtr(50), RightBattery: intPtr(50), DockBattery: intPtr(50),
+		}
+		if got := len(spec.lines(full)); got != len(spec.lineTooltips) {
+			t.Fatalf("%s renders %d lines for %d slots", spec.deviceType, got, len(spec.lineTooltips))
+		}
+	}
+	for _, deviceType := range trayTitleOrder {
+		if !seen[deviceType] {
+			t.Fatalf("trayTitleOrder lists %s with no section", deviceType)
+		}
+	}
+	if len(trayTitleOrder) != len(deviceSections) {
+		t.Fatal("every section must appear in trayTitleOrder")
+	}
+}
+
+func TestDeviceSections_RazerWarningHidesBatteryLines(t *testing.T) {
+	spec, _ := sectionFor(protocol.DeviceTypeRazer)
+	lines := spec.lines(protocol.DeviceState{DeviceType: protocol.DeviceTypeRazer, IsConnected: true, Warning: "Battery unavailable"})
+	if lines[0] != "" || lines[1] != "" || lines[2] != "  ⚠️ Battery unavailable" {
+		t.Fatalf("lines = %q", lines)
+	}
+
+	lines = spec.lines(protocol.DeviceState{DeviceType: protocol.DeviceTypeRazer, IsConnected: true, Battery: intPtr(60), IsCharging: boolPtr(true)})
+	if lines[0] != formatBatteryMenuTitle(intPtr(60)) || lines[1] != "  ⚡ Mode: Charging" || lines[2] != "" {
+		t.Fatalf("lines = %q", lines)
+	}
+}
+
+func TestDeviceSections_GameBudsCaseLineOnlyWithReading(t *testing.T) {
+	spec, _ := sectionFor(protocol.DeviceTypeSteelSeriesGameBuds)
+	state := protocol.DeviceState{DeviceType: protocol.DeviceTypeSteelSeriesGameBuds, IsConnected: true, LeftBattery: intPtr(80)}
+	if lines := spec.lines(state); lines[2] != "" {
+		t.Fatalf("case line = %q without a reading", lines[2])
+	}
+	state.DockBattery = intPtr(40)
+	if lines := spec.lines(state); lines[2] == "" {
+		t.Fatal("case line hidden despite a reading")
+	}
+}
+
+func TestDeviceSections_Visibility(t *testing.T) {
+	tests := []struct {
+		name  string
+		state protocol.DeviceState
+		want  bool
+	}{
+		{"gamebuds dongle without data", protocol.DeviceState{DeviceType: protocol.DeviceTypeSteelSeriesGameBuds, IsConnected: true}, false},
+		{"gamebuds with data", protocol.DeviceState{DeviceType: protocol.DeviceTypeSteelSeriesGameBuds, IsConnected: true, LeftBattery: intPtr(5)}, true},
+		{"razer warning", protocol.DeviceState{DeviceType: protocol.DeviceTypeRazer, IsConnected: true, Warning: "x"}, true},
+		{"hyperx disconnected", protocol.DeviceState{DeviceType: protocol.DeviceTypeHyperXCloudAlpha}, false},
+		{"hammerhead connected", protocol.DeviceState{DeviceType: protocol.DeviceTypeRazerHammerhead, IsConnected: true}, true},
+		{"unknown type", protocol.DeviceState{DeviceType: "nope", IsConnected: true}, false},
+	}
+	for _, tt := range tests {
+		if got := isVisibleDeviceMenuState(tt.state); got != tt.want {
+			t.Errorf("%s: visible = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestFormatConnectedStatus(t *testing.T) {
+	devices := map[string]protocol.DeviceState{
+		"razer":  {DeviceType: protocol.DeviceTypeRazer, IsConnected: true, Battery: intPtr(50)},
+		"hyperx": {DeviceType: protocol.DeviceTypeHyperXCloudAlpha},
+	}
+	if got := formatConnectedStatus(devices); got != "Connected: 1 device(s)" {
+		t.Fatalf("status = %q", got)
+	}
+	if got := formatConnectedStatus(map[string]protocol.DeviceState{"hyperx": {DeviceType: protocol.DeviceTypeHyperXCloudAlpha}}); got != "No devices connected" {
+		t.Fatalf("status = %q", got)
+	}
 }

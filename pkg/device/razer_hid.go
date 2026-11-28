@@ -1,11 +1,9 @@
 package device
 
 import (
-	"log"
+	"fmt"
 	"path/filepath"
 	"strings"
-
-	"github.com/jyablonski/goarctis/pkg/protocol"
 )
 
 const (
@@ -13,43 +11,21 @@ const (
 	razerVendorID    = "00001532"
 )
 
+// Razer products handled by a dedicated non-OpenRazer integration. They must
+// not surface as "battery unavailable" warnings or count as OpenRazer-managed
+// HID presence.
+var razerHIDExcludedProductIDs = []string{
+	fmt.Sprintf("%08X", hammerheadProductID),
+}
+
 type razerHIDDevice struct {
 	ID   string
 	Name string
 }
 
-func newRazerWarningDevice(id, name string) *RazerDevice {
-	if name == "" {
-		name = "Razer Device"
-	}
-	return &RazerDevice{
-		deviceSerial: id,
-		deviceName:   name,
-		stopChan:     make(chan struct{}),
-		warningOnly:  true,
-		state: protocol.DeviceState{
-			DeviceID:    id,
-			DeviceType:  string(DeviceTypeRazer),
-			IsConnected: true,
-			Warning:     razerBatteryUnavailableWarning,
-		},
-	}
-}
-
-func discoverRazerWarningDevices(fs FileSystem) []*RazerDevice {
-	hidDevices, err := findRazerHIDDevices(fs)
-	if err != nil {
-		log.Printf("Could not scan for Razer HID devices: %v", err)
-		return nil
-	}
-
-	devices := make([]*RazerDevice, 0, len(hidDevices))
-	for _, hidDevice := range hidDevices {
-		devices = append(devices, newRazerWarningDevice(hidDevice.ID, hidDevice.Name))
-	}
-	return devices
-}
-
+// findRazerHIDDevices lists Razer HID devices in sysfs. It tells "OpenRazer is
+// broken" apart from "no Razer hardware", which decides between a tray
+// warning and hiding the section, and gates daemon restarts.
 func findRazerHIDDevices(fs FileSystem) ([]razerHIDDevice, error) {
 	entries, err := fs.ReadDir(razerHIDSysfsDir)
 	if err != nil {
@@ -64,7 +40,8 @@ func findRazerHIDDevices(fs FileSystem) ([]razerHIDDevice, error) {
 		if err != nil {
 			continue
 		}
-		if !strings.Contains(strings.ToUpper(string(uevent)), ":"+razerVendorID+":") {
+		upperUevent := strings.ToUpper(string(uevent))
+		if !strings.Contains(upperUevent, ":"+razerVendorID+":") || isExcludedRazerHID(upperUevent) {
 			continue
 		}
 
@@ -88,6 +65,15 @@ func findRazerHIDDevices(fs FileSystem) ([]razerHIDDevice, error) {
 	}
 
 	return devices, nil
+}
+
+func isExcludedRazerHID(upperUevent string) bool {
+	for _, productID := range razerHIDExcludedProductIDs {
+		if strings.Contains(upperUevent, ":"+razerVendorID+":"+productID) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseUeventValue(data []byte, key string) string {

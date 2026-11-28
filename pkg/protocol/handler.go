@@ -4,12 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
+
+	"github.com/jyablonski/goarctis/pkg/debuglog"
 )
 
 const (
 	DeviceTypeSteelSeriesGameBuds = "steelseries_gamebuds"
-	DeviceTypeRazer               = "razer_deathadder"
+	DeviceTypeRazer               = "razer"
 	DeviceTypeHyperXCloudAlpha    = "hyperx_cloud_alpha_wireless"
+	DeviceTypeRazerHammerhead     = "razer_hammerhead_v3_hyperspeed"
 
 	ReportBattery    = 0xB7
 	ReportWearStatus = 0xB5
@@ -173,6 +177,20 @@ func (s DeviceState) String() string {
 			chargingStr = " (Charging)"
 		}
 		return fmt.Sprintf("Battery: %s%s", batteryStr, chargingStr)
+	case DeviceTypeRazerHammerhead:
+		leftStr := "--"
+		rightStr := "--"
+		ancStr := "Unknown"
+		if s.LeftBattery != nil {
+			leftStr = fmt.Sprintf("%d%%", *s.LeftBattery)
+		}
+		if s.RightBattery != nil {
+			rightStr = fmt.Sprintf("%d%%", *s.RightBattery)
+		}
+		if s.ANCMode != nil {
+			ancStr = s.ANCMode.String()
+		}
+		return fmt.Sprintf("L:%s | R:%s | ANC:%s", leftStr, rightStr, ancStr)
 	default:
 		batteryStr := "--"
 		if s.Battery != nil {
@@ -182,7 +200,10 @@ func (s DeviceState) String() string {
 	}
 }
 
+// Handler is shared by the per-interface read goroutines and the poll loop, so
+// all state access goes through mu. Callbacks run after mu is released.
 type Handler struct {
+	mu       sync.Mutex
 	state    DeviceState
 	onChange func(DeviceState)
 }
@@ -197,7 +218,9 @@ func NewHandler() *Handler {
 }
 
 func (h *Handler) SetOnChange(callback func(DeviceState)) {
+	h.mu.Lock()
 	h.onChange = callback
+	h.mu.Unlock()
 }
 
 func (h *Handler) ParseReport(data []byte) error {
@@ -205,6 +228,23 @@ func (h *Handler) ParseReport(data []byte) error {
 		return ErrEmptyReport
 	}
 
+	h.mu.Lock()
+	reportID, oldState, handled := h.applyReportLocked(data)
+	newState := h.copyState()
+	onChange := h.onChange
+	h.mu.Unlock()
+
+	if handled && onChange != nil && !oldState.Equal(newState) {
+		onChange(newState)
+	}
+	if handled && !oldState.Equal(newState) {
+		debuglog.Printf("🎧 GameBuds: state changed after report 0x%02X", reportID)
+	}
+	return nil
+}
+
+// applyReportLocked mutates state for one report. Caller holds h.mu.
+func (h *Handler) applyReportLocked(data []byte) (byte, DeviceState, bool) {
 	reportID := data[0]
 	oldState := h.copyState()
 
@@ -215,7 +255,7 @@ func (h *Handler) ParseReport(data []byte) error {
 			possibleID := data[offset]
 			if possibleID == ReportBattery || possibleID == ReportWearStatus ||
 				possibleID == ReportANCMode || possibleID == ReportInEarEvent {
-				log.Printf("🎧 GameBuds: Found embedded report ID 0x%02X at offset %d, data: %x", possibleID, offset, data)
+				debuglog.Printf("🎧 GameBuds: Found embedded report ID 0x%02X at offset %d, data: %x", possibleID, offset, data)
 				reportID = possibleID
 				break
 			}
@@ -226,43 +266,36 @@ func (h *Handler) ParseReport(data []byte) error {
 			// The pattern 00020000 / 00000000 suggests button press/release
 			// This is likely a media control event (pause/play) - not a status report
 			if len(data) >= 2 && data[1] == 0x02 {
-				log.Printf("🎧 GameBuds: Report 0x00 received (button/control event - pause detected): %x", data)
+				debuglog.Printf("🎧 GameBuds: Report 0x00 received (button/control event - pause detected): %x", data)
 			} else {
-				log.Printf("🎧 GameBuds: Report 0x00 received (button/control event): %x", data)
+				debuglog.Printf("🎧 GameBuds: Report 0x00 received (button/control event): %x", data)
 			}
-			return nil
+			return reportID, oldState, false
 		}
 	}
 
 	switch reportID {
 	case ReportStatus:
-		log.Printf("🎧 GameBuds: Parsing status report (0x%02X)", reportID)
+		debuglog.Printf("🎧 GameBuds: Parsing status report (0x%02X)", reportID)
 		h.parseStatus(data)
 	case ReportBattery:
-		log.Printf("🎧 GameBuds: Parsing battery report (0x%02X)", reportID)
+		debuglog.Printf("🎧 GameBuds: Parsing battery report (0x%02X)", reportID)
 		h.parseBattery(data)
 	case ReportWearStatus:
-		log.Printf("🎧 GameBuds: Parsing wear status report (0x%02X)", reportID)
+		debuglog.Printf("🎧 GameBuds: Parsing wear status report (0x%02X)", reportID)
 		h.parseWearStatus(data)
 	case ReportANCMode:
-		log.Printf("🎧 GameBuds: Parsing ANC mode report (0x%02X)", reportID)
+		debuglog.Printf("🎧 GameBuds: Parsing ANC mode report (0x%02X)", reportID)
 		h.parseANCMode(data)
 	case ReportInEarEvent:
-		log.Printf("🎧 GameBuds: Parsing in-ear event report (0x%02X)", reportID)
+		debuglog.Printf("🎧 GameBuds: Parsing in-ear event report (0x%02X)", reportID)
 		h.parseInEarEvent(data)
 	default:
-		log.Printf("🎧 GameBuds: Unknown report 0x%02X: %x", reportID, data)
-		return nil
+		debuglog.Printf("🎧 GameBuds: Unknown report 0x%02X: %x", reportID, data)
+		return reportID, oldState, false
 	}
 
-	if h.onChange != nil && !oldState.Equal(h.state) {
-		log.Printf("🎧 GameBuds: State changed, triggering callback")
-		h.onChange(h.state)
-	} else if h.onChange != nil {
-		log.Printf("🎧 GameBuds: State unchanged after parsing report 0x%02X", reportID)
-	}
-
-	return nil
+	return reportID, oldState, true
 }
 
 func (h *Handler) copyState() DeviceState {
@@ -340,7 +373,7 @@ func (h *Handler) parseBattery(data []byte) {
 		h.state.RightBattery = &rightBattery
 	}
 
-	log.Printf("🔋 Battery: Left %d%%, Right %d%%", leftBattery, rightBattery)
+	debuglog.Printf("🔋 Battery: Left %d%%, Right %d%%", leftBattery, rightBattery)
 }
 
 // parseStatus parses the consolidated 0xB0 status report returned by the
@@ -381,7 +414,7 @@ func (h *Handler) parseStatus(data []byte) {
 
 	h.state.IsConnected = true
 
-	log.Printf("🔋 GameBuds status: Left %d%% (%s), Right %d%% (%s)",
+	debuglog.Printf("🔋 GameBuds status: Left %d%% (%s), Right %d%% (%s)",
 		int(data[5]), leftStatus, int(data[6]), rightStatus)
 }
 
@@ -395,7 +428,7 @@ func (h *Handler) parseWearStatus(data []byte) {
 	h.state.LeftStatus = &leftStatus
 	h.state.RightStatus = &rightStatus
 
-	log.Printf("👂 Status: Left=%s, Right=%s", leftStatus, rightStatus)
+	debuglog.Printf("👂 Status: Left=%s, Right=%s", leftStatus, rightStatus)
 }
 
 func (h *Handler) parseANCMode(data []byte) {
@@ -405,7 +438,7 @@ func (h *Handler) parseANCMode(data []byte) {
 
 	ancMode := ANCMode(data[1])
 	h.state.ANCMode = &ancMode
-	log.Printf("🎧 ANC Mode: %s", ancMode)
+	debuglog.Printf("🎧 ANC Mode: %s", ancMode)
 }
 
 func (h *Handler) parseInEarEvent(data []byte) {
@@ -431,17 +464,40 @@ func (h *Handler) SetDockBattery(battery int) {
 		return
 	}
 
+	h.mu.Lock()
 	oldState := h.copyState()
 	h.state.DockBattery = &battery
 	h.state.IsConnected = true
+	newState := h.copyState()
+	onChange := h.onChange
+	h.mu.Unlock()
 
-	if h.onChange != nil && !oldState.Equal(h.state) {
-		h.onChange(h.state)
+	if onChange != nil && !oldState.Equal(newState) {
+		onChange(newState)
 	}
 }
 
+// ClearDockBattery forgets the case battery after the case is unplugged so the
+// tray stops showing a stale reading.
+func (h *Handler) ClearDockBattery() {
+	h.mu.Lock()
+	oldState := h.copyState()
+	h.state.DockBattery = nil
+	newState := h.copyState()
+	onChange := h.onChange
+	h.mu.Unlock()
+
+	if onChange != nil && !oldState.Equal(newState) {
+		onChange(newState)
+	}
+}
+
+// GetState returns a deep copy so callers never share pointers with state the
+// read goroutines are still updating.
 func (h *Handler) GetState() DeviceState {
-	return h.state
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.copyState()
 }
 
 func (h *Handler) EncodeCommand(command string, params ...interface{}) ([]byte, error) {
