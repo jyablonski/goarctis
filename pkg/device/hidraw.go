@@ -254,7 +254,9 @@ func (g *gameBudsSource) setSession(session *gameBudsSession) {
 func (g *gameBudsSource) Poll(ctx context.Context) protocol.DeviceState {
 	if g.session != nil {
 		if err := g.session.lostError(); err != nil {
-			g.closeSession()
+			if closeErr := g.closeSession(); closeErr != nil {
+				debuglog.Printf("🎧 GameBuds: close lost session: %v", closeErr)
+			}
 			g.presence.missing(err)
 		}
 	}
@@ -262,7 +264,9 @@ func (g *gameBudsSource) Poll(ctx context.Context) protocol.DeviceState {
 		session, err := g.openSession()
 		if err != nil {
 			g.presence.missing(err)
-			g.closeCase()
+			if closeErr := g.closeCase(); closeErr != nil {
+				debuglog.Printf("🎧 GameBuds: close case: %v", closeErr)
+			}
 			return protocol.DeviceState{}
 		}
 		g.setSession(session)

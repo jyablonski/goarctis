@@ -219,6 +219,13 @@ func answerStatus(left, right byte) func(*fakeHIDRawNode, []byte) {
 	}
 }
 
+func closeGameBuds(t *testing.T, s *gameBudsSource) {
+	t.Helper()
+	if err := s.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
 type publishRecorder struct {
 	ch chan protocol.DeviceState
 }
@@ -260,7 +267,7 @@ func TestGameBuds_PollQueriesStatusAndPublishesReply(t *testing.T) {
 	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return node })
 
 	s, rec := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 
 	if state := s.Poll(context.Background()); !state.IsConnected {
 		t.Fatal("expected dongle session to report connected")
@@ -291,7 +298,7 @@ func TestGameBuds_UnplugAndReplugStartsFreshSession(t *testing.T) {
 	fs.plug("hidraw4", testDongleUevent, "03", func() io.ReadCloser { return first })
 
 	s, rec := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 	s.Poll(context.Background())
 	rec.waitFor(t, hasBatteries(80, 70))
 
@@ -332,7 +339,7 @@ func TestGameBuds_ReadOnlyFallbackSkipsQuery(t *testing.T) {
 	fs.rdwrError["/dev/hidraw4"] = os.ErrPermission
 
 	s, _ := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 	s.Poll(context.Background())
 	if s.session == nil || len(s.session.interfaces) != 1 || s.session.control() != nil {
 		t.Fatal("expected one read-only interface and no control interface")
@@ -354,7 +361,7 @@ func TestGameBuds_CaseBatteryAndUnplugClearsIt(t *testing.T) {
 	fs.plug("hidraw14", testCaseUevent, "01", func() io.ReadCloser { return newFakeHIDRawNode() })
 
 	s, _ := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 
 	state := s.Poll(context.Background())
 	if state.DockBattery == nil || *state.DockBattery != 85 {
@@ -383,7 +390,7 @@ func TestGameBuds_CaseReadTimeoutKeepsCase(t *testing.T) {
 	fs.plug("hidraw13", testCaseUevent, "00", func() io.ReadCloser { return caseNode })
 
 	s, _ := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 
 	start := time.Now()
 	state := s.Poll(context.Background())
@@ -407,7 +414,7 @@ func TestGameBuds_CaseWithoutDeadlineSupportIsDisabledOnce(t *testing.T) {
 	})
 
 	s, _ := newGameBudsHarness(fs)
-	defer s.Close()
+	defer closeGameBuds(t, s)
 	for range 3 {
 		s.Poll(context.Background())
 	}

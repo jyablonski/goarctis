@@ -1,4 +1,4 @@
-.PHONY: build test run clean install release
+.PHONY: build test run clean install release quality install-hooks
 
 # Version detection
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -21,6 +21,24 @@ test-ci:
 test-coverage:
 	gotestsum -- $$(go list ./... | grep -v '/cmd/') -coverprofile=coverage.out
 	go tool cover -html=coverage.out
+
+# Tool versions for `make quality`; keep in sync with .github/workflows/quality-go.yaml.
+# GOTOOLCHAIN pins Go to the CI minor version because golangci-lint and
+# deadcode built for go1.26 can't type-check a newer local stdlib (e.g. Arch's).
+QUALITY_GO_TOOLCHAIN ?= go1.26.11
+GOLANGCI_LINT_VERSION ?= v2.12.1
+DEADCODE_VERSION ?= v0.44.0
+
+# Run the same checks as the Go Quality CI workflow (also runs as a pre-commit hook).
+# Unlike CI, lint reports every issue instead of capping repeats at 3.
+quality:
+	bash scripts/check_gofmt_s.sh
+	GOTOOLCHAIN=$(QUALITY_GO_TOOLCHAIN) go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --max-issues-per-linter=0 --max-same-issues=0
+	GOTOOLCHAIN=$(QUALITY_GO_TOOLCHAIN) go run golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION) -test ./...
+
+# Install the git pre-commit hook defined in .pre-commit-config.yaml
+install-hooks:
+	pre-commit install
 
 # Run the application
 run:

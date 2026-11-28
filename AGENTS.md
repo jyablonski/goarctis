@@ -34,6 +34,8 @@ The app is Linux-focused. Hardware behavior is often empirical, so preserve comm
 - `make run`: run the app locally.
 - `make test`: run package tests with coverage through `gotestsum`.
 - `go test ./...`: acceptable fallback and CI sanity check.
+- `make quality`: run the Go Quality CI checks locally (gofmt -s, golangci-lint, deadcode) with CI-pinned tool and Go versions. Run before handing off changes; `go vet` alone misses errcheck/unused.
+- `make install-hooks`: install the pre-commit hook, which runs `make quality` on commits touching Go files.
 - `make test-razer`: run the Razer discovery utility.
 - `make test-hammerhead`: run the Hammerhead probe (`ARGS="-duration 60s"`).
 - `make deps`: download and tidy modules.

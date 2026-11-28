@@ -138,14 +138,6 @@ func addDisabledHiddenMenuItem(title, tooltip string) *systray.MenuItem {
 	return item
 }
 
-func showMenuItems(items ...*systray.MenuItem) {
-	for _, item := range items {
-		if item != nil {
-			item.Show()
-		}
-	}
-}
-
 func hideMenuItems(items ...*systray.MenuItem) {
 	for _, item := range items {
 		if item != nil {

@@ -5,29 +5,16 @@ repos:
       - id: go-fmt
       - id: go-imports
 
-  - repo: https://github.com/golangci/golangci-lint
-    rev: v2.12.1
-    hooks:
-      - id: golangci-lint-full
-        pass_filenames: false
-
+  # Same checks and pinned versions as .github/workflows/quality-go.yaml
+  # (gofmt -s, golangci-lint, deadcode), defined once in the Makefile.
   - repo: local
     hooks:
-      - id: gofmt-s-check
-        name: Verify gofmt -s
-        entry: bash scripts/check_gofmt_s.sh
+      - id: make-quality
+        name: make quality
+        entry: make quality
         language: system
         pass_filenames: false
-        types: [go]
-
-      - id: deadcode
-        name: deadcode
-        entry: deadcode -test ./...
-        language: golang
-        additional_dependencies:
-          - golang.org/x/tools/cmd/deadcode@v0.44.0
-        pass_filenames: false
-        types: [go]
+        files: '(\.go|go\.mod|go\.sum)$'
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
