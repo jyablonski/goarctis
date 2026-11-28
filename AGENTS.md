@@ -92,7 +92,7 @@ Building or running the tray app requires Linux GTK/AppIndicator development lib
 
 - Implemented in `pkg/device/hammerhead.go`; dongle `1532:0A61`, control channel on hidraw interface 3 only.
 - 64-byte feature reports (report ID 2) via `HIDIOCSFEATURE`/`HIDIOCGFEATURE`, not output writes. Replies must match transaction, class, and command ID; all-zero replies mean the earbuds are unreachable.
-- Protocol derived from Razer's Synapse middleware and github.com/abdooay/hammerhead-control. Battery (`07/80`) is from static analysis; ANC and connection reads were confirmed on hardware by that project.
+- Protocol derived from Razer's Synapse middleware and github.com/abdooay/hammerhead-control. Battery (`07/80`), ANC (`18/86`), and connection (`18/9a`) reads are confirmed on hardware.
 - Excluded from the Razer sysfs presence check (`razer_hid.go`, `razerHIDExcludedProductIDs`) so it never triggers OpenRazer warnings or daemon restarts.
 - Dongle present with no HyperSpeed earbud link (asleep, docked, Bluetooth) is treated as disconnected.
 

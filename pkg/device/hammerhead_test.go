@@ -3,6 +3,7 @@ package device
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"os"
 	"sync"
@@ -173,6 +174,56 @@ func TestParseHammerheadResponse_HardwareCapture(t *testing.T) {
 	}
 	if mode != protocol.ANCOff {
 		t.Fatalf("mode = %v, want Off", mode)
+	}
+}
+
+// Replies captured from a real dongle (both earbuds in ears, ANC on). Only the
+// non-zero prefix and the checksum byte are listed; the rest is zero padding.
+func TestParseHammerheadResponse_OwnHardwareCapture(t *testing.T) {
+	frame := func(prefix string, checksum byte) []byte {
+		b, err := hex.DecodeString(prefix)
+		if err != nil {
+			t.Fatalf("bad fixture %q: %v", prefix, err)
+		}
+		resp := make([]byte, hammerheadReportSize)
+		copy(resp, b)
+		resp[hammerheadChecksumByte] = checksum
+		return resp
+	}
+
+	connReq, _ := buildHammerheadReport(hammerheadGetConnection, 1)
+	data, err := parseHammerheadResponse(frame("02020100000003189a0103", 0x83), connReq)
+	if err != nil {
+		t.Fatalf("connection: %v", err)
+	}
+	if link, err := parseHammerheadConnection(data); err != nil || link != hammerheadLinkBoth {
+		t.Fatalf("connection link = %d, %v; want both", link, err)
+	}
+
+	battReq, _ := buildHammerheadReport(hammerheadGetBattery, 2)
+	data, err = parseHammerheadResponse(frame("0202020000000207803b3b", 0x85), battReq)
+	if err != nil {
+		t.Fatalf("battery: %v", err)
+	}
+	left, right, err := parseHammerheadBattery(data)
+	if err != nil || left == nil || right == nil || *left != 59 || *right != 59 {
+		t.Fatalf("battery = %v/%v, %v; want 59/59", left, right, err)
+	}
+
+	ancReq, _ := buildHammerheadReport(hammerheadGetANC, 3)
+	data, err = parseHammerheadResponse(frame("02026300000003188601010a", 0x97), ancReq)
+	if err != nil {
+		t.Fatalf("ANC: %v", err)
+	}
+	if mode, err := parseHammerheadANC(data); err != nil || mode != protocol.ANCActive {
+		t.Fatalf("ANC = %v, %v; want Active", mode, err)
+	}
+
+	// Seen while the earbuds were being docked: an unsolicited battery push
+	// (transaction 0, status 5) left in the feature buffer. Must be skipped.
+	connReq4, _ := buildHammerheadReport(hammerheadGetConnection, 4)
+	if data, err := parseHammerheadResponse(frame("0205600000000207803b3c", 0x82), connReq4); err != nil || data != nil {
+		t.Fatalf("unsolicited frame = % x, %v; want skipped", data, err)
 	}
 }
 
@@ -392,8 +443,8 @@ func TestHammerhead_PollOnce_EarbudsAsleepIsBounded(t *testing.T) {
 	tr.mu.Lock()
 	gets := tr.gets
 	tr.mu.Unlock()
-	if gets != hammerheadMaxReads {
-		t.Fatalf("GET_FEATURE calls = %d, want %d", gets, hammerheadMaxReads)
+	if gets != hammerheadMaxEmptyReads {
+		t.Fatalf("GET_FEATURE calls = %d, want %d", gets, hammerheadMaxEmptyReads)
 	}
 }
 
@@ -440,6 +491,29 @@ func TestHammerhead_Exchange_SkipsPendingAndStaleReplies(t *testing.T) {
 	}
 	if !bytes.Equal(data, []byte{55, 66}) {
 		t.Fatalf("data = % x, want 37 42", data)
+	}
+}
+
+func TestHammerhead_Exchange_EmptyReadCountResetsOnNonEmptyReply(t *testing.T) {
+	tr := &fakeHammerheadDongle{
+		respond: func(req []byte) [][]byte {
+			var frames [][]byte
+			for range hammerheadMaxEmptyReads - 1 {
+				frames = append(frames, make([]byte, hammerheadReportSize))
+			}
+			frames = append(frames, hammerheadReply(req, hammerheadStatusPending))
+			for range hammerheadMaxEmptyReads - 1 {
+				frames = append(frames, make([]byte, hammerheadReportSize))
+			}
+			return append(frames, hammerheadReply(req, hammerheadStatusOK, 40, 41))
+		},
+	}
+	data, err := newHammerheadHarness(tr).exchange(context.Background(), tr, hammerheadGetBattery)
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	if !bytes.Equal(data, []byte{40, 41}) {
+		t.Fatalf("data = % x, want 28 29", data)
 	}
 }
 

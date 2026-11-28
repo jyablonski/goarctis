@@ -17,9 +17,8 @@ import (
 // Razer Hammerhead V3 HyperSpeed, talked to directly over the dongle's hidraw
 // control interface because OpenRazer does not support it (openrazer#2870).
 // The protocol ("rzDevice40") was derived from Razer's public Synapse web
-// middleware for product 2657; ANC and connection reads were confirmed on
-// hardware by github.com/abdooay/hammerhead-control. The battery command is
-// from static analysis only and still needs hardware confirmation.
+// middleware for product 2657 and github.com/abdooay/hammerhead-control; the
+// battery, ANC, and connection reads are confirmed on hardware.
 const (
 	hammerheadVendorID  = 0x1532
 	hammerheadProductID = 0x0A61
@@ -46,10 +45,14 @@ const (
 
 	// Synapse waits 100ms after SET_FEATURE, then re-reads every 50ms; the
 	// community tool gives up after ~1.5s.
-	hammerheadInitialWait  = 100 * time.Millisecond
-	hammerheadRetryWait    = 50 * time.Millisecond
-	hammerheadMaxReads     = 28
-	hammerheadPollInterval = 5 * time.Second
+	hammerheadInitialWait = 100 * time.Millisecond
+	hammerheadRetryWait   = 50 * time.Millisecond
+	hammerheadMaxReads    = 28
+	// On hardware, all-zero replies only ever meant the earbuds were docked,
+	// asleep, or on Bluetooth (real replies arrive on the first read), so stop
+	// after a few in a row instead of spending the full ~1.5s on every poll.
+	hammerheadMaxEmptyReads = 4
+	hammerheadPollInterval  = 5 * time.Second
 	// Three exchanges of up to ~1.5s each, plus slack.
 	hammerheadPollTimeout = 8 * time.Second
 
@@ -326,6 +329,7 @@ func (s *hammerheadSource) exchange(ctx context.Context, tr hidFeatureTransport,
 		return nil, fmt.Errorf("%s: %w", cmd.name, ctx.Err())
 	}
 
+	empty := 0
 	for range hammerheadMaxReads {
 		resp := make([]byte, hammerheadReportSize)
 		resp[0] = hammerheadReportID
@@ -333,7 +337,13 @@ func (s *hammerheadSource) exchange(ctx context.Context, tr hidFeatureTransport,
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w: %w", cmd.name, errHammerheadTransport, err)
 		}
-		if n > 0 {
+		if n == 0 || isAllZero(resp[:n]) {
+			empty++
+			if empty >= hammerheadMaxEmptyReads {
+				return nil, fmt.Errorf("%s: %w (%d empty reads)", cmd.name, ErrHammerheadNoResponse, empty)
+			}
+		} else {
+			empty = 0
 			debuglog.Printf("🎧 Hammerhead: %s <- %s", cmd.name, hex.EncodeToString(resp[:n]))
 			data, err := parseHammerheadResponse(resp[:n], req)
 			if err != nil {
